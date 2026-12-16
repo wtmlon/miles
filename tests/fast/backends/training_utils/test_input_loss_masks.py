@@ -71,6 +71,7 @@ def test_mask_alignment_survives_packing_and_cp(
             qkv_format=qkv_format,
             allgather_cp=allgather_cp,
         )
+        assert "padding_mask" not in batch
         assert "full_loss_masks" not in batch
         flat_tokens = batch["tokens"].flatten().tolist()
         seen_tokens.extend(token_id for token_id in flat_tokens if token_id != 0)
@@ -83,3 +84,40 @@ def test_mask_alignment_survives_packing_and_cp(
     assert total == sum(input_weights.values())
     for mask, original in zip(masks, original_masks, strict=True):
         torch.testing.assert_close(mask, original)
+
+
+@pytest.mark.parametrize("length,slot", [(71, 8192), (514, 16384), (4097, 131072), (8191, 8192), (8192, 8192)])
+def test_router_padding_from_scheduled_tokens(monkeypatch, length, slot):
+    from types import SimpleNamespace
+
+    from megatron.core.transformer.moe.router import TopKRouter
+
+    # Prompt, tool rows, final natural token and padding all have the same token ID.
+    data = dict(
+        tokens=[torch.zeros(length, dtype=torch.long)],
+        total_lengths=[length],
+        response_lengths=[7],
+        loss_masks=[torch.tensor([1, 1, 0, 0, 0, 1, 0], dtype=torch.int)],
+        thd_padded_lengths=[slot],
+    )
+    monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: torch.device("cpu"))
+    router = SimpleNamespace(enable_expert_bias=True, local_tokens_per_expert=torch.zeros(2))
+    for rank in range(16):
+        state = _parallel_state(16, rank)
+        state.tp = GroupInfo(rank=0, size=1, group=None)
+        monkeypatch.setattr(data_utils, "get_parallel_state", lambda state=state: state)
+        monkeypatch.setattr(context_parallel, "get_parallel_state", lambda state=state: state)
+        batch = data_utils.get_batch(data_utils.DataIterator(data, micro_batch_size=1), list(data))
+        half = slot // 32
+        pos = torch.cat([torch.arange(half) + c * half for c in (rank, 31 - rank)])
+        assert batch["cu_seqlens_host"] == (0, slot)
+        padding = batch["padding_mask"]
+        assert padding.shape == batch["tokens"].shape
+        torch.testing.assert_close(padding.flatten(), pos >= length)
+        assert not (padding & batch["input_loss_masks"].bool()).any()
+        # Native fallback on the last token and all tail rows; only the last token counts.
+        routes = torch.stack([pos < length - 1, pos >= length - 1], dim=1)
+        with torch.no_grad():
+            TopKRouter._apply_expert_bias(router, routes, padding)
+        TopKRouter._apply_expert_bias(router, routes, padding)
+    assert router.local_tokens_per_expert.tolist() == [length - 1, 1]

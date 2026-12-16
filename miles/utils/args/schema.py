@@ -1,4 +1,5 @@
 import argparse
+import logging
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from pydantic.fields import FieldInfo
 from typing_extensions import Self
 
 from miles.utils.pydantic_utils import StrictBaseModel
+
+logger = logging.getLogger(__name__)
 
 _ConfigT = TypeVar("_ConfigT", bound=BaseModel)
 A = Annotated
@@ -116,8 +119,15 @@ def _add_argument(
     kwargs = _argument_kwargs(name=name, annotation=annotation, field=field, argument=argument)
     if argument.reset:
         reset_arg(parser=parser, name=flags[0], **kwargs)
-    else:
-        parser.add_argument(*flags, **kwargs)
+        return
+    # A newer Megatron-LM can already declare one of these flags. Megatron's parser runs first and
+    # stays authoritative: keeping its action leaves the value on the same dest instead of failing
+    # the whole launch on an argparse conflict.
+    taken = [flag for flag in flags if flag in parser._option_string_actions]
+    if taken:
+        logger.warning("miles argument %s not registered: Megatron-LM already declares %s", name, ", ".join(taken))
+        return
+    parser.add_argument(*flags, **kwargs)
 
 
 def _argument_kwargs(*, name: str, annotation: Any, field: FieldInfo, argument: Arg) -> dict[str, Any]:

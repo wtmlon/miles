@@ -280,7 +280,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
         # PaddedRows keeps the per-sample tensors on the host, so their whitening reduces over the gloo group
         on_host = response_layout_type(self.args).sample_device is not None
-        whiten_group = get_parallel_state().effective_dp.gloo_group if on_host else None
+        whiten_group = get_parallel_state().effective_dp_cp.gloo_groups_inner_to_outer if on_host else None
         compute_advantages_and_returns(self.args, rollout_data, whiten_group=whiten_group)
         return data_iterator, num_microbatches
 

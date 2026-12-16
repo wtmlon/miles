@@ -48,7 +48,7 @@ def compute_advantages_and_returns(
     args: Namespace,
     rollout_data: RolloutBatch,
     *,
-    whiten_group: dist.ProcessGroup | None = None,
+    whiten_group: dist.ProcessGroup | list[dist.ProcessGroup] | None = None,
 ) -> None:
     """Compute advantages and returns in-place based on `args.advantage_estimator`.
 
@@ -58,7 +58,7 @@ def compute_advantages_and_returns(
     and "reinforce_plus_plus_baseline". On-policy distillation (OPD) is applied
     orthogonally on top of any estimator via `args.use_opd`. When
     `args.normalize_advantages` is True, advantages are whitened across the
-    data-parallel group using masked statistics.
+    data-parallel x context-parallel group using masked statistics.
 
     Early returns on intermediate pipeline stages; the last stage also
     returns early when neither `log_probs` nor `values` is present, unless
@@ -72,9 +72,9 @@ def compute_advantages_and_returns(
             "rewards", "values", "response_lengths", "loss_masks",
             "total_lengths"). Modified in-place to add "advantages" and
             "returns" keys, each mapping to lists of tensors per sample.
-        whiten_group: The data-parallel group `normalize_advantages` reduces
-            over; None is the effective DP group. A trainer that keeps the
-            per-sample tensors on the host passes its gloo group.
+        whiten_group: The group, or inner-to-outer groups, `normalize_advantages`
+            reduces over; None is the effective DP x CP groups. A trainer that
+            keeps the per-sample tensors on the host passes the gloo groups.
     """
     allow_missing_log_probs = args.skip_actor_forward_only and not args.use_rollout_logprobs
     log_probs_key = "rollout_log_probs" if args.use_rollout_logprobs else "log_probs"
@@ -86,6 +86,8 @@ def compute_advantages_and_returns(
     loss_masks: list[torch.Tensor] = rollout_data.get("loss_masks")
     total_lengths: list[int] = rollout_data.get("total_lengths")
     max_seq_lens: list[int] | None = rollout_data.get("max_seq_lens", None)
+
+    slots = rollout_data.get("thd_padded_lengths")
 
     # under --use-rollout-logprobs every stage holds log-probs, so ask the parallel state, not the tensors
     if not get_parallel_state().is_pp_last_stage:
@@ -104,7 +106,7 @@ def compute_advantages_and_returns(
 
     if log_probs is None and values is None:
         local_masks = get_local_response_loss_masks(
-            total_lengths, response_lengths, loss_masks, args.qkv_format, max_seq_lens
+            total_lengths, response_lengths, loss_masks, args.qkv_format, max_seq_lens, thd_padded_lengths=slots
         )
         kl = [torch.zeros_like(mask, dtype=torch.float32) for mask in local_masks]
     elif args.kl_coef == 0 or not log_probs:
@@ -131,6 +133,7 @@ def compute_advantages_and_returns(
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
         values=values,
+        thd_padded_lengths=slots,
     )
 
     # Apply on-policy distillation KL penalty to advantages (orthogonal to advantage estimator)
@@ -144,7 +147,14 @@ def compute_advantages_and_returns(
 
     if args.normalize_advantages:
         advantages = normalize_advantages(
-            args, advantages, loss_masks, total_lengths, response_lengths, max_seq_lens, whiten_group=whiten_group
+            args,
+            advantages,
+            loss_masks,
+            total_lengths,
+            response_lengths,
+            max_seq_lens,
+            thd_padded_lengths=slots,
+            whiten_group=whiten_group,
         )
 
     rollout_data["advantages"] = advantages
@@ -208,6 +218,7 @@ def loss_function(
             args.qkv_format,
             batch.get("max_seq_lens", None),
             denominators=batch.get("rollout_mask_sums", None),
+            thd_padded_lengths=batch.get("thd_padded_lengths"),
         )
     )
 

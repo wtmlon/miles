@@ -127,6 +127,16 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
     def __getattr__(self, name):
         return getattr(self.group, name)  # config-access-exempt: attribute selected at runtime from name
 
+    # ProcessGroup defines these as C++ properties, so __getattr__ never sees them; symmetric memory
+    # rendezvous resolves the communicator through group_name.
+    @property
+    def group_name(self) -> str:
+        return self.group.group_name
+
+    @property
+    def group_desc(self) -> str:
+        return self.group.group_desc
+
     @staticmethod
     def destroy_process_groups():
         pid = os.getpid()

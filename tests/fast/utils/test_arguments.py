@@ -4713,6 +4713,7 @@ def test_native_backends_own_the_mtp_detach_heads_argument(
 def _dsv41_thd_args(**overrides) -> SimpleNamespace:
     args = dict(
         model_name="deepseekv41",
+        megatron_bridge_model_api="provider",
         context_parallel_size=1,
         allgather_cp=True,
         qkv_format="thd",
@@ -5119,3 +5120,26 @@ class TestMultimodalTokenSpaceProcessingArgs:
             _check_multimodal_token_space_processing_args(
                 args, sglang=SglangConfig(models=[actor], base_args=self._SUPPORTED)
             )
+
+
+@pytest.mark.parametrize(
+    "rm_type, reward_key, custom_rm_path, raises",
+    [
+        ("dapo", None, None, True),
+        ("dapo", "score", None, False),
+        ("dapo", None, "my.rm", False),
+        ("deepscaler", None, None, False),
+        (None, None, None, False),
+    ],
+)
+def test_dapo_reward_needs_a_reward_key_before_any_rollout(rm_type, reward_key, custom_rm_path, raises):
+    from miles.utils.arguments import _validate_reward_key
+
+    args = argparse.Namespace(
+        rm_type=rm_type, reward_key=reward_key, custom_rm_path=custom_rm_path, custom_reward_post_process_path=None
+    )
+    if raises:
+        with pytest.raises(ValueError, match="--reward-key score"):
+            _validate_reward_key(args)
+    else:
+        _validate_reward_key(args)

@@ -352,6 +352,8 @@ def compute_mis_weights_with_cp(
 
     qkv_format = args.qkv_format
     max_seq_lens = kwargs.get("max_seq_lens", None)
+    # Full-60 MoK packs each sample into a slot; its CP chunks follow the slot, not the bare length.
+    slots = kwargs.get("thd_padded_lengths")
     if qkv_format == "bshd":
         assert max_seq_lens is not None, "max_seq_lens is required when qkv_format is bshd"
 
@@ -364,6 +366,7 @@ def compute_mis_weights_with_cp(
                 response_length,
                 qkv_format,
                 max_seq_lens[i] if max_seq_lens is not None else None,
+                thd_padded_length=None if slots is None else slots[i],
             )
             for i, (log_prob, total_length, response_length) in enumerate(
                 zip(log_probs, total_lengths, response_lengths, strict=False)
@@ -392,6 +395,7 @@ def compute_mis_weights_with_cp(
                 response_lengths[i],
                 qkv_format,
                 max_seq_lens[i] if max_seq_lens is not None else None,
+                thd_padded_length=None if slots is None else slots[i],
             )
             for i in range(len(values))
         ]

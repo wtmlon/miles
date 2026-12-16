@@ -146,6 +146,10 @@ def aggregate_forward_results(
     if not forward_data_store:
         return rollout_data
 
+    # A precomputed schedule can reorder even fixed-size single-document batches.
+    # Restore the shard order used by the response masks and padded slots.
+    schedule = data_iterator.micro_batch_indices
+    origin_indices = [i for batch in schedule for i in batch] if schedule is not None else None
     keys = forward_data_store[0].keys()
     for key in keys:
         values = []
@@ -153,13 +157,9 @@ def aggregate_forward_results(
             assert isinstance(batch_result[key], list), f"Expected list for key {key}, got {type(batch_result[key])}"
             values += batch_result[key]
 
-        # Handle dynamic batch size: restore original order
-        if args.use_dynamic_batch_size and hasattr(
-            data_iterator, "micro_batch_indices"
-        ):  # config-access-exempt: only dynamic-batch iterators expose micro-batch indices
+        if origin_indices is not None:
             origin_values = [None] * len(values)
-            origin_indices = sum(data_iterator.micro_batch_indices, [])
-            for value, origin_index in zip(values, origin_indices, strict=False):
+            for value, origin_index in zip(values, origin_indices, strict=True):
                 origin_values[origin_index] = value
             values = origin_values
 
@@ -197,6 +197,8 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
         loss_masks = rollout_data["loss_masks"]
         total_lengths = rollout_data["total_lengths"]
         max_seq_lens = rollout_data.get("max_seq_lens", None)
+        slots = rollout_data.get("thd_padded_lengths")
+        sum_of_sample_mean = None
         # per-rollout-mean count share: scored rollouts / dp (None = legacy local count)
         rollout_count_share = None
         if (num_scored_rollouts := rollout_data.get("num_scored_rollouts")) is not None:
@@ -210,6 +212,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "loss_masks",
                 "sample_indices",
                 "rollout_ids",
+                "raw_reward_indices",
                 "rollout_mask_sums",
                 "rollout_routed_experts",
                 "rollout_indexer_topk",
@@ -217,6 +220,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "rollout_sampling_mask_offsets",
                 "rollout_topk_lengths",
                 "max_seq_lens",
+                "thd_padded_lengths",
                 "dynamic_global_batch_size",
                 "witness_ids",
                 "weight_versions",
@@ -251,18 +255,23 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                         "teacher_log_probs",
                         "opd_reverse_kl",
                         "entropy",
+                        "ref_entropy",
+                        "teacher_entropy",
                         "topk_logprob_abs_diff",
                         "topk_set_mismatch",
                         "train_rollout_logprob_abs_diff",
                     ]:
-                        sum_of_sample_mean = get_sum_of_sample_mean(
-                            total_lengths,
-                            response_lengths,
-                            loss_masks,
-                            qkv_format=args.qkv_format,
-                            max_seq_lens=max_seq_lens,
-                            denominators=rollout_data.get("rollout_mask_sums", None),
-                        )
+                        # All response fields share the same rank-local masks and denominators.
+                        if sum_of_sample_mean is None:
+                            sum_of_sample_mean = get_sum_of_sample_mean(
+                                total_lengths,
+                                response_lengths,
+                                loss_masks,
+                                qkv_format=args.qkv_format,
+                                max_seq_lens=max_seq_lens,
+                                thd_padded_lengths=slots,
+                                denominators=rollout_data.get("rollout_mask_sums"),
+                            )
                         per_rank_sum = cp_size * sum_of_sample_mean(tensor)
                         if rollout_count_share is not None:
                             count = rollout_count_share
@@ -368,18 +377,14 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 percentile = {f"p{min(math.ceil(q*100),100)}": p for q, p in zip(quantiles, percentile, strict=True)}
                 return percentile
 
+            # Filter geometry and values with the same shard-local sample indices.
             raw_rewards = rollout_data["raw_reward"]
-            # Additional metrics for correct cases are calculated separately below.
-            correct_response_lengths = []
-            correct_total_lengths = []
-            correct_loss_masks = []
-            correct_entropy = []
-            for i, raw_reward in enumerate(raw_rewards):
-                if raw_reward == 1:
-                    correct_response_lengths.append(response_lengths[i])
-                    correct_total_lengths.append(total_lengths[i])
-                    correct_loss_masks.append(loss_masks[i])
-                    correct_entropy.append(-rollout_data["log_probs"][i])
+            indices = rollout_data.get("raw_reward_indices", range(len(total_lengths)))
+            correct = [i for i, source in enumerate(indices) if raw_rewards[source] == 1]
+            correct_response_lengths = [response_lengths[i] for i in correct]
+            correct_total_lengths = [total_lengths[i] for i in correct]
+            correct_loss_masks = [loss_masks[i] for i in correct]
+            correct_entropy = [-rollout_data["log_probs"][i] for i in correct]
             num_correct_responses = len(correct_total_lengths)
             rollout_data["correct_response_lengths"] = correct_response_lengths
             correct_response_length_percentile = quantile(
@@ -390,7 +395,13 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
             if len(correct_entropy) > 0:
                 # per-sample mean over the correct subset, not per-rollout
                 sum_of_sample_mean = get_sum_of_sample_mean(
-                    correct_total_lengths, correct_response_lengths, correct_loss_masks, denominators=None
+                    correct_total_lengths,
+                    correct_response_lengths,
+                    correct_loss_masks,
+                    qkv_format=args.qkv_format,
+                    max_seq_lens=None if max_seq_lens is None else [max_seq_lens[i] for i in correct],
+                    thd_padded_lengths=None if slots is None else [slots[i] for i in correct],
+                    denominators=None,
                 )
                 correct_entropy = sum_of_sample_mean(torch.cat(correct_entropy, dim=0))
                 rollout_data["correct_entropy"] = [correct_entropy.item()] * num_correct_responses

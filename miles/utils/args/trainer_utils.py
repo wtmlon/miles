@@ -38,6 +38,10 @@ def compute_trainer_config(
     backend_names = base_backend_values.keys() | TrainerBackendTraitConfig.model_fields.keys()
     if all_config.train_backend == "megatron":
         backend_names -= CHECKPOINT_LOAD_FIELDS
+    # A newer Megatron-LM can grow a flag Miles already models in TrainerConfig (e.g.
+    # --wandb-run-id). TrainerConfig owns such a name; keep it out of the backend namespace so
+    # the two configs stay disjoint.
+    backend_names -= TrainerConfig.model_fields.keys()
     values["backend"] = backend_cls(**{name: values[name] for name in backend_names})
     return TrainerConfig.model_validate({name: values[name] for name in TrainerConfig.model_fields if name in values})
 

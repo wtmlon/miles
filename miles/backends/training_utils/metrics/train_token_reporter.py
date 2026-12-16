@@ -36,6 +36,7 @@ def train_token_rows(
     rollout_data: dict, *, rank: int, cp_rank: int, cp_size: int, qkv_format: str
 ) -> list[TrainTokens]:
     max_seq_lens = rollout_data.get("max_seq_lens")
+    slots = rollout_data.get("thd_padded_lengths")
     truncated = rollout_data.get("truncated")
     # score-only micro-batches come last and are never trained on
     num_score_only = rollout_data.get("num_score_only_microbatches", 0)
@@ -54,6 +55,7 @@ def train_token_rows(
             cp_size=cp_size,
             qkv_format=qkv_format,
             max_seq_len=None if max_seq_lens is None else int(max_seq_lens[i]),
+            thd_padded_length=None if slots is None else slots[i],
         )
         per_token = {field: _slice_of(rollout_data.get(field), i, expected=len(positions)) for field in _SLICED_FIELDS}
         rows.append(
@@ -73,13 +75,26 @@ def train_token_rows(
 
 
 def response_positions(
-    total_length: int, response_length: int, *, cp_rank: int, cp_size: int, qkv_format: str, max_seq_len: int | None
+    total_length: int,
+    response_length: int,
+    *,
+    cp_rank: int,
+    cp_size: int,
+    qkv_format: str,
+    max_seq_len: int | None,
+    thd_padded_length: int | None = None,
 ) -> np.ndarray:
     """The response positions a context-parallel rank's per-token values cover, in the order it holds them."""
     if cp_size == 1:
         return np.arange(response_length)
     _, _, logits_offsets, _ = get_logits_and_tokens_offset_with_cp(
-        total_length, response_length, qkv_format, max_seq_len, cp_rank=cp_rank, cp_size=cp_size
+        total_length,
+        response_length,
+        qkv_format,
+        max_seq_len,
+        cp_rank=cp_rank,
+        cp_size=cp_size,
+        thd_padded_length=thd_padded_length,
     )
     # the logit at absolute position p scores response position p - (prompt_length - 1)
     shift = total_length - response_length - 1

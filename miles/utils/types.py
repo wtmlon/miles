@@ -11,6 +11,25 @@ from miles.utils.sampling_mask import RolloutSamplingMask
 LEGACY_WEIGHT_VERSIONS_KEY = "legacy_weight_versions"
 
 
+def is_binary_loss_mask(mask, response_length: int) -> bool:
+    """Validate natural response rows before integer conversion or rollout-wide summation."""
+    if isinstance(mask, torch.Tensor):
+        if mask.is_meta or mask.is_nested or mask.layout != torch.strided or mask.is_complex() or mask.is_quantized:
+            return False
+        return mask.shape == (response_length,) and bool(((mask == 0) | (mask == 1)).all())
+    if not isinstance(mask, (list, tuple, numpy.ndarray)):
+        return False
+    try:
+        values = numpy.asarray(mask)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    if values.shape != (response_length,) or values.dtype.kind not in "biuf":
+        return False
+    if not values.dtype.isnative or values.dtype.itemsize > 8 or values.strides[0] < 0:
+        return False
+    return bool(numpy.all((values == 0) | (values == 1)))
+
+
 @dataclass(frozen=True)
 class SampleLineage:
     """Tracks an output's source and position among sibling outputs."""

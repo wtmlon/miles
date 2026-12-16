@@ -45,7 +45,12 @@ def set_default_megatron_args(args):
         args.rope_type = "yarn" if args.multi_latent_attention else "rope"
 
     if args.vocab_size and not args.padded_vocab_size:
-        args.padded_vocab_size = _vocab_size_with_padding(args.vocab_size, args)
+        try:
+            args.padded_vocab_size = _vocab_size_with_padding(args.vocab_size, args)
+        except TypeError:  # newer Megatron-LM takes the factors instead of the namespace
+            args.padded_vocab_size = _vocab_size_with_padding(
+                args.vocab_size, args.make_vocab_size_divisible_by, args.tensor_model_parallel_size
+            )
 
     if not args.tokenizer_model and not args.tokenizer_type:
         logger.info("--tokenizer-model not set, use --hf-checkpoint as tokenizer model.")

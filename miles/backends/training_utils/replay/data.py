@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from miles.backends.training_utils.data.context_parallel import CPLayout, take_ranges
+from miles.backends.training_utils.data.context_parallel import CPLayout, take_ranges, validate_thd_pack_alignment
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.output_store.plan import ForwardSegments, RowRead, StorePlanError, is_segments_column
 from miles.utils.replay_base import BaseReplayManager
@@ -77,7 +77,7 @@ def attach_replay_data(
 ):
     """Load rollout replay tensors into `manager`'s replay queues, one micro batch per `fill(index)`.
 
-    `rollout_data[manager.data_key]` contains one tensor per sample with shape
+    `rollout_data[manager.data_key]` contains one tensor (or a leased Full-60 NumPy array) per sample with shape
     `[num_tokens - 1, num_streams, topk]`, or, from the output store, each sample's
     `ForwardSegments`, whose rows this rank reads per micro batch from `output_store`.
     Micro batch `index` holds the samples the log-prob and train forwards see as their
@@ -99,6 +99,12 @@ def attach_replay_data(
         raise ValueError(f"{data_key} is required in rollout_data for replay.")
 
     order = data_iterator[0].microbatch_indices(sum(num_microbatches))
+    # The EP collective already ran in shard preprocessing. Never call it on the replay worker.
+    slots = rollout_data.get("thd_padded_lengths")
+    if slots is not None:
+        if len(slots) != len(rollout_data["tokens"]):
+            raise ValueError("Replay needs one THD padded length per shard sample")
+        slots = tuple(slots)
     column = rollout_data[data_key]
     from_store = is_segments_column(column)
     if from_store:
@@ -151,9 +157,19 @@ def attach_replay_data(
             max_seq_len=max_seq_len,
             pad_size=pad_size,
         )
-        local_ranges = layout.local_ranges([t.size(0) for t in tokens])
+        batch_slots = [slots[j] for j in order[index]] if slots is not None else None
+        local_ranges = layout.local_ranges([t.size(0) for t in tokens], thd_padded_lengths=batch_slots)
+        if batch_slots is not None:
+            validate_thd_pack_alignment(batch_slots, cp_size=layout.cp_size, pad_size=pad_size)
         if from_store:
             rows = _read_local_rows(manager.read_slot, samples, local_ranges, blocks=blocks)
+        elif batch_slots is not None:
+            # A short sample can inherit a 256K slot. Materialize only local rows of this PP stage,
+            # not a global padded [256K, all layers, topk] tensor on every replay worker.
+            rows = [
+                [_local_inline_block(sample, ranges, block) for block in blocks]
+                for sample, ranges in zip(samples, local_ranges, strict=True)
+            ]
         else:
             # zstd rollout rows are uint8/int16; the -1 padding and torch.gather need at least int32
             samples = [s.to(torch.promote_types(s.dtype, torch.int32)) for s in samples]
@@ -210,6 +226,29 @@ def attach_replay_data(
             del rollout_data[data_key]
 
     manager.attach(fill, len(order), finish)
+
+
+def _local_inline_block(
+    sample: torch.Tensor | np.ndarray, ranges: Sequence[tuple[int, int]], block: tuple[int, int]
+) -> torch.Tensor:
+    start, end = block
+    if not 0 <= start < end <= sample.shape[1]:
+        raise ValueError("Replay block is outside the available inline streams")
+    shape = (sum(b - a for a, b in ranges), end - start, sample.shape[2])
+    if isinstance(sample, np.ndarray):
+        # All validated Full-60 route dtypes fit int32. Copy from immutable store
+        # memory directly into the final local buffer, including dtype promotion.
+        local = torch.full(shape, -1, dtype=torch.int32, device="cpu")
+        target = local.numpy()
+    else:
+        local = sample.new_full(shape, -1, dtype=torch.promote_types(sample.dtype, torch.int32))
+        target = local
+    offset = 0
+    for a, b in ranges:
+        source = sample[a:b, start:end]
+        target[offset : offset + source.shape[0]] = source
+        offset += b - a
+    return local
 
 
 def _read_local_rows(

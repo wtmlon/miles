@@ -175,7 +175,9 @@ def validate_args(args):
         "which miles does not launch; use --sglang-attn-dp-size for attention DP"
     )
 
-    if sglang_attention_dp_enabled(attn_dp_size=args.sglang_attn_dp_size):
+    if sglang_attention_dp_enabled(
+        attn_dp_size=getattr(args, "sglang_attn_dp_size", 1)
+    ):  # config-access-exempt: optional SGLang CLI field varies by adapted version
         args.router_dp_aware = True
 
     if args.sglang_router_policy is None and args.use_session_server:

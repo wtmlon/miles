@@ -283,6 +283,10 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = False
+    ernie55_physical_routing_payload: A[
+        bool,
+        Arg(help="Decode inline open-source SGLang ERNIE55 int32 routes using the local HF checkpoint layout."),
+    ] = False
     use_indexer_replay: A[
         bool,
         Arg(help="Replay indexer topk decisions for layers with indexers."),

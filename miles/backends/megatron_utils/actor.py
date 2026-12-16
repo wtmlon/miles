@@ -7,6 +7,7 @@ from contextlib import ExitStack, nullcontext
 
 import torch
 import torch.distributed as dist
+from megatron.core.utils import get_model_config
 from megatron.training.async_utils import maybe_finalize_async_save
 from torch_memory_saver import torch_memory_saver
 
@@ -20,6 +21,7 @@ from miles.backends.megatron_utils.megatron_config import has_megatron_checkpoin
 from miles.backends.megatron_utils.megatron_to_hf import converter_model_name
 from miles.backends.megatron_utils.rematerialize_utils import build_main_cast_context
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator import get_hf_weight_iterator
+from miles.backends.training_utils.data.ernie55_mok import use_full60_mok_schedule
 from miles.backends.training_utils.data.rollout import (
     DataIterator,
     get_data_iterator,
@@ -131,6 +133,8 @@ def _setup_disk_offload_reclaim(disk_dir: str) -> None:
 
 
 class MegatronTrainRayActor(TrainRayActor):
+    _plan_full60_mok = False  # Rollout-only actors never build a model.
+
     @property
     def _trains_indexers(self) -> bool:
         # Megatron leaves --dsa-indexer-loss-coeff None unless set, which like 0 means no indexer loss
@@ -206,6 +210,11 @@ class MegatronTrainRayActor(TrainRayActor):
         dist.barrier(group=get_gloo_group())
 
         if args.offload_train:
+            # Importing Megatron-LM's dynamic inference context switches the process-wide saver to
+            # hook_mode="torch"; Miles preloads the preload-mode hook, and torch-mode allocations
+            # cannot be exported over CUDA IPC to colocated engines.
+            if torch_memory_saver._impl is None:
+                torch_memory_saver.hook_mode = "preload"
             if (x := args.train_memory_margin_bytes) > 0:
                 # --train-memory-margin-bytes can tune this
                 logger.info(f"Set torch_memory_saver.memory_margin_bytes to {x}")
@@ -257,6 +266,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
 
         verify_megatron_parallel_state(self.model)
+        self._plan_full60_mok = parallel_state.cp.size > 1 and use_full60_mok_schedule(
+            get_model_config(self.model[0]), args, parallel_state
+        )
 
         self._asleep = False
         self._grad_buffer_paused = False
@@ -664,10 +676,12 @@ class MegatronTrainRayActor(TrainRayActor):
             m.stage = stage
 
     def _clear_replays(self) -> None:
-        """Drop this step's replay entries, stopping the fills still running."""
+        """Stop fills before releasing the shard; no cursor may survive an attempt."""
         for m in all_replay_managers:
             if m.enabled:
                 m.clear_all()
+                m.set_current(None)
+            m.stage = "fallthrough"
 
     @with_logs
     def _compute_log_prob(
@@ -718,6 +732,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     output_store=self.output_store,
                     witness_info=witness_info,
                     token_space_processor=self.token_space_processor,
+                    plan_full60_mok=self._plan_full60_mok,
                     train_parallel_config=get_parallel_state().train_parallel_config(
                         supports_precomputed_schedule=True
                     ),

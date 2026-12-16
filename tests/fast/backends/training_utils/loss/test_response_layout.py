@@ -401,3 +401,142 @@ def test_a_supported_run_and_every_dynamic_shape_run_pass_startup(static_shapes,
         monkeypatch.setattr(response_layout.platforms.current_platform, "dynamic_shapes", True)
         validate_response_layout_args(_startup_args(loss_type="sft_loss", use_tis=True))
         assert not caplog.records
+
+
+@pytest.mark.parametrize("true_on_policy", [False, True])
+@pytest.mark.parametrize("per_token", [False, True])
+@pytest.mark.parametrize("recompute", [False, True])
+def test_scheduled_policy_grad_matches_unpadded_loss(monkeypatch, true_on_policy, per_token, recompute):
+    """Simulate each zigzag owner; compare the dispatched policy objective and its full logits gradient."""
+    from miles.backends.training_utils import parallel
+    from miles.backends.training_utils.loss.objective import loss_function
+    from miles.backends.training_utils.parallel import GroupInfo
+
+    monkeypatch.setattr(parallel, "_parallel_state", None)
+    state = make_parallel_state()
+    args = _args(
+        true_on_policy_mode=true_on_policy,
+        calculate_per_token_loss=per_token,
+        use_rollout_logprobs=True,
+        recompute_loss_function=recompute,
+        use_kl_loss=True,
+        kl_loss_type="k3",
+        kl_loss_coef=0.05,
+        entropy_coef=0.01,
+    )
+    # EP peer forces a 131072-token slot. Its 4096-row first chunk leaves a singleton
+    # on rank 1 and no response on the other fourteen ranks.
+    total, response, slot = 4098, 9, 131072
+    tokens = torch.arange(total) % 8
+    scores = torch.randn(1, total, 8, generator=torch.Generator().manual_seed(72))
+    active = torch.tensor([1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+    rows = torch.arange(total - response - 1, total - 1)
+    old = scores[0, rows].log_softmax(-1).gather(1, tokens[rows + 1, None]).flatten()
+    columns = dict(
+        advantages=torch.linspace(-1.0, 1.0, response),
+        ref_log_probs=old - 0.3,
+        rollout_log_probs=old + torch.linspace(-0.1, 0.1, response),
+    )
+
+    def run(local, owned, cp):
+        batch = dict(
+            unconcat_tokens=[tokens],
+            total_lengths=[total],
+            response_lengths=[response],
+            loss_masks=[active],
+            rollout_mask_sums=[active.sum() + 3],
+        )
+        batch.update({key: [values[owned]] for key, values in columns.items()})
+        if cp > 1:
+            batch["thd_padded_lengths"] = [slot]
+        local = local.detach().clone().requires_grad_()
+        loss, count, log = loss_function(args, batch, 1, local, apply_megatron_loss_scaling=True, num_rollouts=1)
+        # Megatron averages gradients across intra-DP x CP.
+        loss = loss / cp
+        assert torch.isfinite(loss)
+        assert count.item() == (active.sum().item() if per_token else 1)
+        loss.backward()
+        assert local.grad is not None and torch.isfinite(local.grad).all()
+        return loss.detach(), local.grad, dict(zip(log["keys"], log["values"][1:], strict=True))
+
+    expected, expected_grad, metrics = run(scores, slice(None), 1)
+    assert expected_grad.abs().sum() > 0
+    assert expected_grad[0, rows[~active.bool()]].count_nonzero() == 0
+    total_loss = 0.0
+    sums = {k: 0.0 for k in metrics if k != "ess_ratio"}  # ESS requires a real CP sum before its ratio
+    for rank in range(16):
+        state.cp = state.intra_dp_cp = GroupInfo(rank=rank, size=16, group=None)
+        pos = torch.cat([torch.arange(4096) + chunk * 4096 for chunk in (rank, 31 - rank)])
+        natural = pos < total
+        local = torch.full((1, pos.numel(), 8), float("nan"))  # unused rows must not enter the loss
+        local[:, natural] = scores[:, pos[natural]]
+        owned = (rows // 4096 == rank) | (rows // 4096 == 31 - rank)
+        loss, grad, reported = run(local, owned, 16)
+        torch.testing.assert_close(grad[:, natural], expected_grad[:, pos[natural]], atol=1e-7, rtol=1e-5)
+        assert grad[:, ~natural].count_nonzero() == 0
+        total_loss += loss
+        for k in sums:
+            sums[k] += reported[k]
+    torch.testing.assert_close(total_loss, expected)
+    for k in sums:
+        torch.testing.assert_close(sums[k], metrics[k], msg=k)
+
+
+def _scheduled_policy_worker(rank, rendezvous):
+    from datetime import timedelta
+
+    from miles.backends.training_utils.loss.objective import loss_function
+    from miles.backends.training_utils.parallel import GroupInfo, ParallelState, set_parallel_state
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
+    try:
+        tp_groups = [dist.new_group([i]) for i in range(2)]
+        one = GroupInfo(rank=0, size=1, group=None)
+        tp = GroupInfo(rank=0, size=1, group=tp_groups[rank])
+        world = GroupInfo(rank=rank, size=2, group=dist.group.WORLD)
+        args = _args(use_rollout_logprobs=True, use_kl_loss=True, kl_loss_type="k3", kl_loss_coef=0.1)
+        for estimator, total in itertools.product(("grpo", "gspo"), (7, 10, 15)):
+            # CP2, 32-row slot: first chunk only, singleton across seam, then second chunk only.
+            args.advantage_estimator = estimator
+            tokens = torch.arange(total) % 8
+            full = torch.randn((1, total, 8), generator=torch.Generator().manual_seed(45))
+            mask = torch.tensor([1.0, 0.0, 1.0, 1.0])
+            logit_rows = torch.arange(total - 5, total - 1)
+            old = full[0, logit_rows].log_softmax(-1).gather(1, tokens[-4:, None]).flatten()
+            columns = dict(
+                advantages=torch.tensor([1.0, 0.0, -0.2, 0.7]),
+                ref_log_probs=old - 0.2,
+                rollout_log_probs=old + torch.tensor([0.1, -0.1, -0.05, 0.02]),
+            )
+
+            def run(cp, scores, keep, _tokens=tokens, _total=total, _mask=mask, _columns=columns):
+                set_parallel_state(
+                    ParallelState(intra_dp=one, intra_dp_cp=cp, cp=cp, tp=tp, pp=one, ep=one, etp=one, indep_dp=one)
+                )
+                batch = dict(
+                    unconcat_tokens=[_tokens], total_lengths=[_total], response_lengths=[4], loss_masks=[_mask]
+                )
+                if cp.size > 1:
+                    batch["thd_padded_lengths"] = [32]
+                batch.update({key: [col[keep]] for key, col in _columns.items()})
+                scores = scores.clone().requires_grad_()
+                loss, _, log = loss_function(args, batch, 1, scores, apply_megatron_loss_scaling=True, num_rollouts=1)
+                (loss / cp.size).backward()
+                return scores.grad, torch.cat([(loss.detach() / cp.size).reshape(1), log["values"][1:]])
+
+            expected_grad, expected = run(one, full, slice(None))
+            positions = torch.cat([torch.arange(8) + c * 8 for c in (rank, 3 - rank)])
+            natural = positions < total
+            scores = torch.full((1, 16, 8), float("nan"))
+            scores[:, natural] = full[:, positions[natural]]
+            grad, metrics = run(world, scores, logit_rows // 8 == rank)
+            dist.all_reduce(metrics)
+            torch.testing.assert_close(metrics, expected, atol=1e-6, rtol=1e-5)
+            torch.testing.assert_close(grad[:, natural], expected_grad[:, positions[natural]], atol=1e-7, rtol=1e-5)
+            assert grad[:, ~natural].count_nonzero() == 0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_scheduled_policy_collectives_match_unpadded_loss(tmp_path):
+    torch.multiprocessing.spawn(_scheduled_policy_worker, args=((tmp_path / "cp").as_uri(),), nprocs=2, join=True)

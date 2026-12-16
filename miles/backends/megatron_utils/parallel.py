@@ -108,18 +108,57 @@ class PackedSeqParamsWithHostCuSeqlens(PackedSeqParams):
     cu_seqlens_host: tuple[int, ...] = field(kw_only=True)
 
 
-def get_packed_seq_params(batch: dict[str, torch.Tensor], args: Namespace) -> PackedSeqParams:
-    if args.qkv_format == "thd":
-        packed_seq_params = PackedSeqParamsWithHostCuSeqlens(
-            cu_seqlens_q=batch["cu_seqlens"],
-            cu_seqlens_kv=batch["cu_seqlens"],
-            max_seqlen_q=batch["max_seqlen"],
-            max_seqlen_kv=batch["max_seqlen"],
-            qkv_format="thd",
-            cu_seqlens_host=batch["cu_seqlens_host"],
-            total_tokens=batch["cu_seqlens_host"][-1],
-        )
-        batch["packed_seq_params"] = packed_seq_params
-        return packed_seq_params
-    else:
+def get_packed_seq_params(
+    batch: dict[str, torch.Tensor], args: Namespace, model_config=None
+) -> PackedSeqParams | None:
+    if args.qkv_format != "thd":
         return None
+
+    cu_seqlens = batch["cu_seqlens"]
+    ernie_cp = getattr(
+        model_config, "context_parallel_size", 1
+    ) > 1 and hasattr(  # config-access-exempt: optional ERNIE CP flag varies by Megatron SDK version
+        model_config, "ernie_cp_key_gather_inverse_grad"
+    )
+    cp_metadata = {}
+    if ernie_cp:
+        if model_config.cp_partition_mode != "zigzag" or args.allgather_cp:
+            raise ValueError("ERNIE 5.5 CP requires Miles' per-sample zigzag THD packing")
+        # The fused zigzag scorer expects both padded boundaries on the same tensor.
+        cp_metadata = dict(
+            cu_seqlens_q_padded=cu_seqlens,
+            cu_seqlens_kv_padded=cu_seqlens,
+            cp_partition_mode="zigzag",
+        )
+
+    packed_seq_params = PackedSeqParamsWithHostCuSeqlens(
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
+        max_seqlen_q=batch["max_seqlen"],
+        max_seqlen_kv=batch["max_seqlen"],
+        qkv_format="thd",
+        cu_seqlens_host=batch["cu_seqlens_host"],
+        total_tokens=batch["cu_seqlens_host"][-1],
+        **cp_metadata,
+    )
+    if ernie_cp:
+        # Match Bridge's batch builder, without importing the optional ERNIE SDK for other models.
+        from megatron.bridge.models.ernie.modeling_ernie55.context_parallel import (
+            prebuild_zigzag_cp_geometry,
+            require_cp_layout_api,
+        )
+
+        cp_group = get_parallel_state().cp.group
+        api = require_cp_layout_api("Miles ERNIE 5.5 THD batching")
+        api.prebuild_thd_cp_partition_routes(packed_seq_params, cp_group)
+        prebuild_zigzag_cp_geometry(
+            packed_seq_params,
+            cp_group=cp_group,
+            local_rows=batch["tokens"].size(-1),
+            device=cu_seqlens.device,
+            what="Miles ERNIE 5.5 THD batching",
+            with_inverse=model_config.ernie_cp_key_gather_inverse_grad,
+        )
+
+    batch["packed_seq_params"] = packed_seq_params
+    return packed_seq_params

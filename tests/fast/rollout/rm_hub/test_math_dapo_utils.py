@@ -106,3 +106,22 @@ class TestComputeScore:
         result = compute_score(solution, gt, strict_box_verify=strict_box)
         assert result["score"] == expected_score
         assert result["acc"] == expected_acc
+
+
+class TestTrailingSpecialTokens:
+    """Full-60 ERNIE 5.5 rollouts keep their chat markers unless --rollout-skip-special-tokens is set,
+    and the Answer: pattern captures to end of line, so the marker was graded as part of the answer."""
+
+    @pytest.mark.parametrize(
+        "marker",
+        ["<|end_of_sentence|>", "<|eot|>", "<|end_of_sentence|><|im_end|>", "<\uff5cend\u2581of\u2581sentence\uff5c>"],
+    )
+    def test_a_marker_glued_to_the_answer_scores_like_a_bare_answer(self, marker):
+        assert compute_score(f"Answer: 42{marker}", "42") == compute_score("Answer: 42", "42")
+
+    def test_a_marker_does_not_rescue_a_wrong_answer(self):
+        assert compute_score("Answer: 41<|end_of_sentence|>", "42")["score"] == -1.0
+
+    def test_a_marker_inside_the_answer_is_left_alone(self):
+        wrong, bare = compute_score("Answer: 4<|x|>2", "42"), compute_score("Answer: 42", "42")
+        assert wrong["score"] == -1.0 and bare["score"] == 1.0

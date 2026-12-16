@@ -49,7 +49,13 @@ def _install_process_environment(
     monkeypatch.setattr(torch, "manual_seed", lambda seed: None)
     monkeypatch.setattr(initialize.tensor_parallel, "model_parallel_cuda_manual_seed", lambda *args: None)
     monkeypatch.setattr(initialize, "_get_all_rng_states", lambda: ())
-    monkeypatch.setattr(initialize, "_build_tokenizer", _build_tokenizer)
+    # Newer Megatron passes its run config before the backend arguments.
+    builder = (
+        (lambda cfg, backend: _build_tokenizer(backend))
+        if initialize._BUILD_TOKENIZER_TAKES_RUN_CONFIG
+        else _build_tokenizer
+    )
+    monkeypatch.setattr(initialize, "_build_tokenizer", builder)
     monkeypatch.setattr(train_actor, "load_hf_config", lambda path: SimpleNamespace())
     monkeypatch.setattr(train_actor, "load_tokenizer", lambda *args, **kwargs: SimpleNamespace(vocab_size=128))
     monkeypatch.setattr(actor_module, "fault_hook_controller", _FaultHookController())

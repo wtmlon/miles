@@ -12,6 +12,8 @@ import torch
 from tests.fast.utils.output_store.test_plan import Ref, Spec, stored_parts
 
 from miles.backends.training_utils import parallel
+from miles.backends.training_utils.data import rollout as data_utils
+from miles.backends.training_utils.data.context_parallel import iter_local_response_rows
 from miles.backends.training_utils.data.rollout import DataIterator
 from miles.backends.training_utils.replay.data import (
     attach_replay_data,
@@ -238,6 +240,62 @@ def test_a_dump_keeps_none_for_a_sample_no_micro_batch_holds(monkeypatch):
         rollout_data=rollout_data,
     )
     assert [rows is None for rows in rollout_data["routes"]] == [False, False, True]
+
+
+@pytest.mark.parametrize("rank", range(16))
+def test_cp16_thd_batch_response_and_replay_align(monkeypatch, rank):
+    # With 32 chunks per sample, lengths 65 and 19 give chunk widths 3 and 1.
+    # The first response begins at row 30: logit row 29 predicts across a chunk boundary.
+    lengths, prompts = [65, 19], [30, 4]
+    response_lengths = [n - p for n, p in zip(lengths, prompts, strict=True)]
+    tokens = [torch.arange(1, 66), torch.arange(101, 120)]
+    masks = [torch.arange(n, dtype=torch.int) % 2 for n in response_lengths]
+    args = SimpleNamespace(
+        qkv_format="thd",
+        allgather_cp=False,
+        train_backend="megatron",
+        backend=SimpleNamespace(sequence_parallel=False),
+        data_pad_size_multiplier=16,
+        save_debug_train_data=None,
+    )
+    state = SimpleNamespace(cp=SimpleNamespace(size=16, rank=rank), tp=SimpleNamespace(size=1, rank=0))
+    monkeypatch.setattr(parallel, "_parallel_state", state)
+    monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: torch.device("cpu"))
+    rollout = dict(tokens=tokens, loss_masks=masks, total_lengths=lengths, response_lengths=response_lengths)
+    batch = data_utils.get_batch(DataIterator(rollout, micro_batch_size=2), list(rollout), pad_multiplier=16)
+    rollout.update(routes=[t[:-1].reshape(-1, 1, 1) for t in tokens], max_seq_lens=None)
+    replay = _Replay()
+    _attach(
+        _manager([replay]),
+        args=args,
+        data_iterator=[DataIterator(rollout, micro_batch_size=2)],
+        num_microbatches=[1],
+        rollout_data=rollout,
+    )
+    response_rows = iter_local_response_rows(
+        batch["tokens"].numel(),
+        unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=lengths,
+        response_lengths=response_lengths,
+        qkv_format="thd",
+        allgather_cp=False,
+        include_response_indices=True,
+    )
+    expected_tokens, expected_masks, expected_replay = [], [], []
+    for n, p, t, mask, width, rows in zip(lengths, prompts, tokens, masks, (3, 1), response_rows, strict=True):
+        positions = [c * width + i for c in (rank, 31 - rank) for i in range(width)]
+        slot = len(expected_tokens)
+        logits = [(slot + i, pos + 1) for i, pos in enumerate(positions) if p <= pos + 1 < n]
+        assert [r for start, end in rows.row_ranges for r in range(start, end)] == [r for r, _ in logits]
+        assert rows.tokens.tolist() == [int(t[label]) for _, label in logits]
+        assert list(rows.response_indices) == [label - p for _, label in logits]
+        expected_tokens.extend(int(t[pos]) if pos < n else 0 for pos in positions)
+        expected_masks.extend(int(mask[pos - p]) if p <= pos < n else 0 for pos in positions)
+        expected_replay.extend(int(t[pos]) if pos < n - 1 else -1 for pos in positions)
+    # 8 local rows before batch padding, rounded up to 16 by TP1 × pad multiplier.
+    assert batch["tokens"].flatten().tolist() == expected_tokens + [0] * 8
+    assert batch["input_loss_masks"].flatten().tolist() == expected_masks + [0] * 8
+    assert replay.recorded[0][:, 0].tolist() == expected_replay + [-1] * 8
 
 
 def _fill_thd_cp2(monkeypatch, *, cp_rank, allgather_cp, lengths, data_pad_size_multiplier, indexer):
@@ -892,3 +950,190 @@ def test_validate_zigzag_cp_replays_checks_registration_and_aggregates_pp(monkey
     _with_peer([0, 0])
     with pytest.raises(AssertionError, match="zigzag CP"):
         validate_zigzag_cp_replays(_manager([], indexer=True))
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["inline", "store"])
+@pytest.mark.parametrize("rank", range(16))
+def test_ep_slots_align_replay_forward_and_recompute(monkeypatch, fake_plugin, rank, stored):
+    state = SimpleNamespace(cp=SimpleNamespace(size=16, rank=rank), tp=SimpleNamespace(size=1, rank=0))
+    monkeypatch.setattr(parallel, "_parallel_state", state)
+    monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: torch.device("cpu"))
+    # Use the host recording branch, without accelerator-pinned buffers.
+    monkeypatch.setattr(data_utils.current_platform, "dynamic_shapes", False)
+    args = SimpleNamespace(
+        qkv_format="thd",
+        allgather_cp=False,
+        train_backend="megatron",
+        backend=SimpleNamespace(sequence_parallel=False),
+        data_pad_size_multiplier=128,
+        save_debug_train_data=None,
+    )
+    lengths, slots = [71, 4097, 9517], [8192, 131072, 16384]
+    order = [[1], [0], [2]]
+    tokens = [torch.arange(1, n + 1) for n in lengths]
+    routes = [
+        (t[:-1, None, None] + torch.arange(4)[None, :, None] + torch.arange(2)).remainder(251).to(torch.uint8)
+        for t in tokens
+    ]
+    store = None
+    if stored:
+        routes, objects = _stored(routes, indexer=False, splits=(2,))
+        store = _FakeOutputStore(objects)
+    data = dict(
+        tokens=tokens,
+        routes=routes,
+        total_lengths=lengths,
+        response_lengths=[1] * len(lengths),
+        loss_masks=[torch.ones(1, dtype=torch.int) for _ in lengths],
+        thd_padded_lengths=slots,
+    )
+    iterator = DataIterator(data, micro_batch_indices=order)
+    manager = _manager([])
+    manager.enabled = True
+    replay = manager.create_replay(stream_idx=3)
+    manager.set_current(replay)
+    attach_replay_data(
+        manager,
+        args=args,
+        data_iterator=[iterator],
+        num_microbatches=[1, 2],
+        rollout_data=data,
+        output_store=store,
+        sequence_first=True,
+        blocks=stream_blocks(manager.replays),
+    )
+    try:
+        for stage in ("replay_forward", "replay_forward", "replay_backward"):
+            iterator.reset()
+            manager.clear_all_forward()
+            manager.stage = stage
+            for (i,) in order:
+                batch = data_utils.get_batch(iterator, ["tokens", "total_lengths", "response_lengths", "loss_masks"])
+                local = batch["tokens"].flatten()
+                assert local.numel() == slots[i] // 16
+                actual = manager.get_replay_indices(local.numel(), 2)
+                valid = (local > 0) & (local < lengths[i])
+                expected = (local[:, None] + 3 + torch.arange(2)).remainder(251).int()
+                expected[~valid] = -1
+                torch.testing.assert_close(actual, expected)
+        assert replay.top_indices_list == [None] * len(order)
+        assert "routes" not in data
+        if stored:
+            assert (
+                store.read_bytes
+                == sum(
+                    sum(max(0, min((c + 1) * (s // 32), n - 1) - c * (s // 32)) for c in (rank, 31 - rank))
+                    for n, s in zip(lengths, slots, strict=True)
+                )
+                * 2
+                * 2
+                * 4
+            )  # two stored streams, top-2, int32
+    finally:
+        manager.clear_all()
+        manager._worker.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("slots", [[], [4096], [8191], [8224]])
+def test_replay_rejects_incomplete_or_misaligned_slots(monkeypatch, slots):
+    state = SimpleNamespace(cp=SimpleNamespace(size=16, rank=0), tp=SimpleNamespace(size=1, rank=0))
+    monkeypatch.setattr(parallel, "_parallel_state", state)
+    args = SimpleNamespace(qkv_format="thd", allgather_cp=False, data_pad_size_multiplier=128)
+    data = dict(tokens=[torch.arange(4097)], routes=[torch.ones(4096, 1, 2)], thd_padded_lengths=slots)
+    manager = _manager([_Replay()])
+    try:
+        with pytest.raises(ValueError, match="THD"):
+            _attach(
+                manager,
+                args=args,
+                data_iterator=[DataIterator(data, micro_batch_size=1)],
+                num_microbatches=[1],
+                rollout_data=data,
+            )
+    finally:
+        manager.clear_all()
+        if manager._worker is not None:
+            manager._worker.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.int32])
+@pytest.mark.parametrize("rank", [0, 1, 15])
+def test_full60_readonly_pickle5_routes(monkeypatch, dtype, rank):
+    """Ray's cloudpickle protocol with immutable out-of-band buffers, without a Ray cluster."""
+    from ray import cloudpickle
+
+    state = SimpleNamespace(
+        cp=SimpleNamespace(size=16, rank=rank),
+        tp=SimpleNamespace(size=1, rank=0),
+        ep=SimpleNamespace(group=object()),
+        vpp_size=1,
+    )
+    monkeypatch.setattr(parallel, "_parallel_state", state)
+    monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, **kwargs: None)
+    args = SimpleNamespace(
+        qkv_format="thd",
+        allgather_cp=False,
+        train_backend="megatron",
+        backend=SimpleNamespace(sequence_parallel=False),
+        data_pad_size_multiplier=128,
+        save_debug_train_data=None,
+        multimodal_token_space_processing=False,
+        use_rollout_routing_replay=True,
+        enable_witness=False,
+        true_on_policy_mode=False,
+        use_dynamic_global_batch_size=False,
+    )
+    lengths = [258, 71, 8191]
+    shard = dict(
+        tokens=[list(range(1, n + 1)) for n in lengths],
+        total_lengths=lengths,
+        response_lengths=[2] * 3,
+        loss_masks=[[1, 0]] * 3,
+        rollout_log_probs=[np.array([-1.0, -2.0], dtype=np.float32) for _ in lengths],
+        micro_batch_indices=[[1], [0], [2]],
+        num_microbatches=[1, 2],
+        num_rollouts=[2, 4],
+    )
+    routes = [np.zeros((n - 1, 86, 10), dtype=dtype) for n in lengths]
+    for i, row in enumerate(routes):
+        row[:, 45] = (np.arange(len(row))[:, None] + np.arange(10) + i) % 251
+    shard["rollout_routed_experts"] = routes
+    buffers = []
+    payload = cloudpickle.dumps(shard, protocol=5, buffer_callback=buffers.append)
+    wire = [bytes(buf.raw()) for buf in buffers]
+    data = cloudpickle.loads(payload, buffers=wire)
+    original = data["rollout_routed_experts"]
+    assert all(not a.flags.writeable for a in original)
+    data_utils.prepare_rollout_data(args, data, plan_full60_mok=True)
+    assert data["rollout_routed_experts"] is original  # no full-column clone or writable tensor alias
+    (iterator,), counts = data_utils.get_data_iterator(args, None, data)
+    assert counts == [1, 2] and data_utils.get_num_rollouts(args, data, 2) == [2, 4]
+    replay = _Replay(stream_idx=45)
+    manager = _manager([replay])
+    manager.data_key = "rollout_routed_experts"
+    try:
+        _attach(
+            manager, args=args, data_iterator=[iterator], num_microbatches=counts, rollout_data=data, blocks=[(45, 46)]
+        )
+        for i, local in zip([1, 0, 2], replay.recorded, strict=True):
+            batch = data_utils.get_batch(
+                iterator, ["tokens", "total_lengths", "response_lengths", "loss_masks", "rollout_log_probs"]
+            )
+            assert batch["cu_seqlens_host"] == (0, 8192)
+            tokens = batch["tokens"].flatten()
+            expected = (tokens[:, None] - 1 + i + torch.arange(10)).remainder(251).int()
+            expected[(tokens == 0) | (tokens == lengths[i])] = -1
+            torch.testing.assert_close(local, expected)
+            assert torch.equal(batch["input_loss_masks"].flatten().bool(), tokens == lengths[i] - 1)
+            assert batch["rollout_log_probs"][0].tolist() == [
+                score
+                for token, score in zip((lengths[i] - 2, lengths[i] - 1), (-1.0, -2.0), strict=True)
+                if (tokens == token).any()
+            ]
+            local.fill_(-1)
+            np.testing.assert_array_equal(original[i], routes[i])
+    finally:
+        manager.clear_all()
+        if manager._worker is not None:
+            manager._worker.shutdown(wait=True)

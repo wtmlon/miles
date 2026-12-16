@@ -2,6 +2,7 @@
 # and https://github.com/OpenRLHF/OpenRLHF/blob/10c733694ed9fbb78a0a2ff6a05efc7401584d46/openrlhf/trainer/ppo_utils/experience_maker.py
 
 from argparse import Namespace
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch
@@ -41,6 +42,8 @@ def compute_ess_ratio_contribution(
     qkv_format: str,
     max_seq_lens: list[int] | None,
     calculate_per_token_loss: bool,
+    *,
+    thd_padded_lengths: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Return an ESS contribution compatible with ``aggregate_train_losses``.
 
@@ -57,6 +60,7 @@ def compute_ess_ratio_contribution(
         response_lengths,
         qkv_format,
         max_seq_lens,
+        thd_padded_lengths=thd_padded_lengths,
     )
     local_lengths = [mask.size(0) for mask in local_masks]
     is_weights_per_sample = _safe_exp_neg_ppo_kl(ppo_kl.detach()).split(local_lengths, dim=0)
@@ -567,6 +571,8 @@ def get_reinforce_plus_plus_returns(
     total_lengths: list[int],
     kl_coef: float,
     gamma: float,
+    *,
+    thd_padded_lengths: Sequence[int] | None = None,
 ) -> list[torch.Tensor]:
     """
     Calculates discounted returns for REINFORCE++ (https://arxiv.org/pdf/2501.03262)
@@ -589,12 +595,13 @@ def get_reinforce_plus_plus_returns(
 
     final_returns_chunks = []
     for i in range(len(rewards)):
+        slot = None if thd_padded_lengths is None else thd_padded_lengths[i]
         local_kl_chunk = kl[i]
         total_len, response_len = total_lengths[i], response_lengths[i]
 
         if cp_size > 1:
             # Step 1,2:Gather all chunks and token_offsets from all ranks and reconstruct the full response tensor by splitting and placing each part
-            full_kl_response = all_gather_with_cp(local_kl_chunk, total_len, response_len)
+            full_kl_response = all_gather_with_cp(local_kl_chunk, total_len, response_len, thd_padded_length=slot)
         else:
             full_kl_response = local_kl_chunk
 
@@ -614,7 +621,9 @@ def get_reinforce_plus_plus_returns(
 
         # Step 4: Pick up the results corresponding to our local chunk's parts.
         if cp_size > 1:
-            local_returns_chunk = slice_log_prob_with_cp(returns_for_seq, total_len, response_len)
+            local_returns_chunk = slice_log_prob_with_cp(
+                returns_for_seq, total_len, response_len, thd_padded_length=slot
+            )
         else:
             local_returns_chunk = returns_for_seq
 
@@ -723,6 +732,8 @@ def get_advantages_and_returns_batch(
     gamma,
     lambd,
     chunked: bool = True,
+    *,
+    thd_padded_lengths: Sequence[int] | None = None,
 ):
     """
     Batched GAE with CP support, computed over trainable tokens only.
@@ -759,6 +770,7 @@ def get_advantages_and_returns_batch(
         terminal_rewards:  list[float], one scalar sequence reward per sample
         qkv_format:        str, sequence layout used to split tensors across CP ranks
         max_seq_lens:      list[int] of BSHD padded lengths, or None for THD
+        thd_padded_lengths: scheduled THD slots for both CP gather and inverse slice
         loss_masks:        list[Tensor], full-response masks, each has shape [R_i]
     Output:
         advantages_list:   list[Tensor], each current-CP-rank tensor has shape [C_i]
@@ -780,6 +792,7 @@ def get_advantages_and_returns_batch(
         else:  # qkv_format == "thd" or cp_size == 1
             max_seq_lens_per_sample = [None] * B
 
+        slots = [None] * B if thd_padded_lengths is None else thd_padded_lengths
         device = values_list[0].device
         dtype = values_list[0].dtype
 
@@ -787,16 +800,17 @@ def get_advantages_and_returns_batch(
             full_values_list = []
             full_rewards_list = []
 
-            for total_len, resp_len, v, r, max_seq_len in zip(
+            for total_len, resp_len, v, r, max_seq_len, slot in zip(
                 total_lengths,
                 response_lengths,
                 values_list,
                 rewards_list,
                 max_seq_lens_per_sample,
-                strict=False,
+                slots,
+                strict=True,
             ):
-                full_v = all_gather_with_cp(v, total_len, resp_len, qkv_format=qkv_format, max_seq_len=max_seq_len)
-                full_r = all_gather_with_cp(r, total_len, resp_len, qkv_format=qkv_format, max_seq_len=max_seq_len)
+                full_v = all_gather_with_cp(v, total_len, resp_len, qkv_format, max_seq_len, thd_padded_length=slot)
+                full_r = all_gather_with_cp(r, total_len, resp_len, qkv_format, max_seq_len, thd_padded_length=slot)
                 full_values_list.append(full_v)
                 full_rewards_list.append(full_r)
 
@@ -866,6 +880,7 @@ def get_advantages_and_returns_batch(
                     resp_len,
                     qkv_format=qkv_format,
                     max_token_len=max_seq_len,
+                    thd_padded_length=slots[i],
                 )
                 ret_full = slice_log_prob_with_cp(
                     ret_full,
@@ -873,6 +888,7 @@ def get_advantages_and_returns_batch(
                     resp_len,
                     qkv_format=qkv_format,
                     max_token_len=max_seq_len,
+                    thd_padded_length=slots[i],
                 )
 
             advantages_list.append(adv_full)

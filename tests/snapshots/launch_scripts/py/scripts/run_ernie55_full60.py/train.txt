@@ -1,0 +1,129 @@
+### 0
+export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
+  --address="http://127.0.0.1:8265"
+  --runtime-env-json='{"env_vars": {"PYTHONUNBUFFERED": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0", "no_proxy": "127.0.0.1,127.0.0.1", "MASTER_ADDR": "127.0.0.1", "MCORE_DSV4_GROUP_PROJ_BMM": "1", "MCORE_DSA_STABLE_INDEXER_TOPK": "0", "NCCL_CUMEM_ENABLE": "1", "NCCL_MNNVL_ENABLE": "1", "ERNIE55_CUDA_HEAD_LIBRARY": "/root/paddlejob/ernie55-work/libernie55_multimax_sm103.so", "CUDA_HOME": "/usr/local/cuda", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false", "PYTHONNOUSERSITE": "1", "PYTHONPATH": "/root/paddlejob/ernie55-work/Megatron-Bridge/src:<REPO_ROOT>:/root/paddlejob/ernie55-work/Megatron-LM:/frozen/pythonpath"}}'
+  -- python3 <REPO_ROOT>/train.py
+  --megatron-to-hf-mode bridge
+  --megatron-bridge-model-api builder
+  --custom-megatron-model-config-path miles_plugins.models.ernie55.configure_ernie55_model_config
+  --bf16
+  --tensor-model-parallel-size 1
+  --pipeline-model-parallel-size 1
+  --context-parallel-size 1
+  --qkv-format thd
+  --log-probs-backend torch
+  --num-layers 86
+  --hidden-size 4096
+  --ffn-hidden-size 14336
+  --num-attention-heads 64
+  --vocab-size 201216
+  --disable-bias-linear
+  --normalization RMSNorm
+  --norm-epsilon 1e-06
+  --swiglu
+  --untie-embeddings-and-output-weights
+  --position-embedding-type none
+  --rotary-base 8000000
+  --no-rope-fusion
+  --multi-latent-attention
+  --qk-layernorm
+  --q-lora-rank 1024
+  --kv-lora-rank 512
+  --qk-head-dim 448
+  --qk-pos-emb-head-dim 64
+  --v-head-dim 512
+  --num-experts 512
+  --moe-ffn-hidden-size 2048
+  --moe-shared-expert-intermediate-size 2048
+  --moe-router-topk 10
+  --moe-layer-freq '[0,0,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1]'
+  --moe-router-score-function sigmoid
+  --moe-router-enable-expert-bias
+  --moe-router-dtype fp32
+  --moe-router-bias-update-rate 0
+  --moe-aux-loss-coeff 0
+  --moe-token-dispatcher-type alltoall
+  --moe-grouped-gemm
+  --train-backend megatron
+  --hf-checkpoint /root/paddlejob/hf_view_nomtp_local
+  --load /root/paddlejob/hf_view_nomtp_local
+  --finetune
+  --tokenizer-model /root/paddlejob/hf_view_nomtp_local
+  --tokenizer-type HuggingFaceTokenizer
+  --trust-remote-code
+  --actor-num-nodes 16
+  --actor-num-gpus-per-node 4
+  --num-gpus-per-node 4
+  --colocate
+  --rollout-num-gpus-per-engine 4
+  --pipeline-model-parallel-size 2
+  --context-parallel-size 16
+  --expert-model-parallel-size 32
+  --expert-tensor-parallel-size 1
+  --seq-length 262144
+  --micro-batch-size 1
+  --dsa-attention-backend megatron
+  --dsa-kernel-backend cudnn
+  --moe-token-dispatcher-type flex
+  --moe-flex-dispatcher-backend hybridep
+  --moe-megakernel-backend mok
+  --moe-megakernel-backend-config '{"macrobatch_size": 16384, "schedule_capacity_multiplier": 0.5, "max_local_tokens": 16384}'
+  --moe-virtual-expert-load-balance
+  --recompute-granularity full
+  --recompute-method uniform
+  --recompute-num-layers 2
+  --use-distributed-optimizer
+  --optimizer adam
+  --lr 1e-6
+  --lr-decay-style constant
+  --attention-dropout 0
+  --hidden-dropout 0
+  --distributed-timeout-minutes 60
+  --log-probs-chunk-size 512
+  --prompt-data /root/paddlejob/pfsl3-rl-public/liuting19/miles_ernie55_live_sync/data/dapo-math-17k-miles.jsonl
+  --input-key prompt
+  --label-key label
+  --apply-chat-template
+  --rollout-shuffle
+  --rm-type dapo
+  --reward-key score
+  --eval-reward-key acc
+  --num-rollout 1000
+  --rollout-batch-size 256
+  --n-samples-per-prompt 8
+  --global-batch-size 2048
+  --rollout-max-response-len 16384
+  --rollout-temperature 1.0
+  --rollout-top-p 1.0
+  --rollout-skip-special-tokens
+  --loss-type policy_loss
+  --advantage-estimator gspo
+  --eps-clip 1e-3
+  --eps-clip-high 1e-3
+  --eps-clip-c 3.0
+  --kl-coef 0
+  --entropy-coef 0
+  --use-tis
+  --custom-tis-function-path examples.infra_features.train_infer_mismatch_helper.mis.compute_mis_weights_with_cp
+  --get-mismatch-metrics
+  --tis-level token
+  --tis-mode clip
+  --tis-lower-bound 0.997
+  --tis-upper-bound 1.003
+  --use-rs
+  --rs-level token
+  --rs-lower-bound 0
+  --rs-upper-bound 1e30
+  --rs-veto-threshold 1e-4
+  --use-routing-replay
+  --use-rollout-routing-replay
+  --ernie55-physical-routing-payload
+  --use-miles-router
+  --sglang-kv-cache-dtype fp8_e4m3
+  --sglang-mem-fraction-static 0.75
+  --sglang-chunked-prefill-size 16384
+  --sglang-context-length 262154
+  --sglang-enable-fp32-lm-head
+  --sglang-max-running-requests 128
+  --sglang-admin-api-key frozen-admin-key  
+  --deploy-component all

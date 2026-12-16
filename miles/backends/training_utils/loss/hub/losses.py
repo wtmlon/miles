@@ -161,21 +161,21 @@ def policy_loss_function(
     full_log_probs = None
     full_old_log_probs = None
     if need_full_log_probs:
-        full_log_probs = [
-            all_gather_with_cp(log_prob, total_length, response_length)
-            for log_prob, total_length, response_length in zip(
-                layout.per_sample(log_probs), total_lengths, response_lengths, strict=False
-            )
-        ]
+        slots = batch.get("thd_padded_lengths")
+
+        def gather_responses(local):
+            return [
+                all_gather_with_cp(
+                    part, total_lengths[i], response_lengths[i], thd_padded_length=None if slots is None else slots[i]
+                )
+                for i, part in enumerate(layout.per_sample(local))
+            ]
+
+        full_log_probs = gather_responses(log_probs)
         if args.skip_actor_forward_only and not args.use_rollout_logprobs:
             full_old_log_probs = [full_log_prob.detach() for full_log_prob in full_log_probs]
         else:
-            full_old_log_probs = [
-                all_gather_with_cp(old_log_prob, total_length, response_length)
-                for old_log_prob, total_length, response_length in zip(
-                    layout.per_sample(old_log_probs), total_lengths, response_lengths, strict=False
-                )
-            ]
+            full_old_log_probs = gather_responses(old_log_probs)
 
     # Compute OPSM mask if enabled
     if args.use_opsm:
@@ -282,6 +282,7 @@ def policy_loss_function(
                 "response_lengths": response_lengths,
                 "parallel_state": parallel_state,
                 "max_seq_lens": max_seq_lens,
+                "thd_padded_lengths": batch.get("thd_padded_lengths"),
             }
             pg_loss, modified_response_masks, tis_metrics = load_function(x)(**tis_kwargs)
 
@@ -347,9 +348,9 @@ def policy_loss_function(
         if args.kl_loss_coef != 0:
             loss = loss + args.kl_loss_coef * kl_loss
 
-    # make sure the gradient could backprop correctly; fp32 sum avoids fp16 inf -> nan
+    # Keep empty CP ranks in backward without reading unused logits (0 * NaN is NaN).
     if log_probs.numel() == 0:
-        loss += 0 * logits.sum(dtype=torch.float32)
+        loss = loss + logits[:0].sum(dtype=torch.float32)
 
     train_rollout_logprob_abs_diff = None
     train_rollout_kl = None
@@ -445,6 +446,7 @@ def value_loss_function(
         total_lengths=batch["total_lengths"],
         response_lengths=batch["response_lengths"],
         max_seq_lens=batch.get("max_seq_lens", None),
+        thd_padded_lengths=batch.get("thd_padded_lengths"),
     )
     values = torch.cat([value.flatten() for value in values["values"]], dim=0)
 
@@ -504,6 +506,7 @@ def sft_loss_function(
         response_lengths=response_lengths,
         with_entropy=False,
         max_seq_lens=batch.get("max_seq_lens", None),
+        thd_padded_lengths=batch.get("thd_padded_lengths"),
         lm_head=batch.get("lm_head"),
     )
 
@@ -511,9 +514,9 @@ def sft_loss_function(
     log_probs = torch.cat(log_probs, dim=0)
     loss = -sum_of_sample_mean(log_probs)
 
-    # make sure the gradient could backprop correctly; fp32 sum avoids fp16 inf -> nan
+    # Keep empty CP ranks in backward without reading unused logits (0 * NaN is NaN).
     if log_probs.numel() == 0:
-        loss += 0 * logits.sum(dtype=torch.float32)
+        loss = loss + logits[:0].sum(dtype=torch.float32)
 
     return (
         loss,

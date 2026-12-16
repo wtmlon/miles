@@ -1,0 +1,104 @@
+--- a/sglang/srt/model_executor/model_runner_components/weight_updater.py
++++ b/sglang/srt/model_executor/model_runner_components/weight_updater.py
+@@ -344,8 +344,19 @@
+         DefaultModelLoader.restore_weights_before_loading(
+             self.get_model(), torch.device(self.device)
+         )
++        # Models whose load_weights only validates a whole-model stream (a bucketed
++        # update sends one bucket per call) open a per-session accumulator here.
++        begin = getattr(self.get_model(), "begin_online_weight_update", None)
++        if begin is not None:
++            begin()
+
+     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> None:
++        # run_post_load also means no load_weights call ran (P2P/RDMA writers), so
++        # there is no accumulator to validate.
++        if not run_post_load:
++            end = getattr(self.get_model(), "end_online_weight_update", None)
++            if end is not None:
++                end()
+         if run_post_load:
+             post_load_weights(self.get_model())
+         DefaultModelLoader.postprocess_weights(
+--- a/sglang/srt/models/ernie55.py
++++ b/sglang/srt/models/ernie55.py
+@@ -1038,9 +1038,38 @@
+         return self.model.end_layer
+
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+-        Ernie5_5WeightLoader(self).load_all(weights)
++        state = getattr(self, "_online_update_state", None)
++        loader = Ernie5_5WeightLoader(self)
++        if state is not None:
++            _restore_loader_state(loader, state)
++        # Between begin_online_weight_update() and end_online_weight_update() a
++        # bucketed update streams the model over several calls, each carrying a
++        # slice, so completeness is only checkable once the last bucket arrived.
++        loader.load_all(weights, check_complete=state is None)
++        if state is not None:
++            state["loaded"] |= loader.loaded
+         self.post_load_weights()
+
++    def begin_online_weight_update(self) -> None:
++        """Open a stream of partial load_weights calls, each one weight bucket."""
++        self._online_update_state = {
++            "loaded": set(),
++            "expert_shards": {},
++            "pending_wo_a": {},
++            "pending_indexer_wk": {},
++            "fused_indexer_halves": {},
++        }
++
++    def end_online_weight_update(self) -> None:
++        """Validate the union of every bucket against the full parameter set."""
++        state = getattr(self, "_online_update_state", None)
++        if state is None:
++            return
++        del self._online_update_state
++        loader = Ernie5_5WeightLoader(self)
++        _restore_loader_state(loader, state)
++        loader.finish()
++
+     def post_load_weights(self) -> None:
+         # Splits the MLA layers' kv_b_proj into w_kc / w_vc (HCA layers have none).
+         DeepseekV2WeightLoaderMixin.post_load_weights(self)
+@@ -1052,6 +1081,20 @@
+ _WO_A_BLOCK = 128
+
+
++def _restore_loader_state(loader: "Ernie5_5WeightLoader", state: dict) -> None:
++    """Carry one bucket's load bookkeeping into the next bucket's loader.
++
++    The dict values are shared with ``state``, so a half-arrived fp8 pair, an
++    expert's w1/w3 shards or a fused indexer's wk/weights_proj halves seen in an
++    earlier bucket are still paired at end_online_weight_update().
++    """
++    loader.loaded |= state["loaded"]
++    loader.expert_shards = state["expert_shards"]
++    loader.pending_wo_a = state["pending_wo_a"]
++    loader.pending_indexer_wk = state["pending_indexer_wk"]
++    loader.fused_indexer_halves = state["fused_indexer_halves"]
++
++
+ def _quantize_wo_a(attn: Ernie5_5HcaAttention, weight: torch.Tensor) -> None:
+     from sglang.srt.layers.quantization.fp8_utils import per_block_cast_to_fp8
+
+@@ -1239,10 +1282,16 @@
+         # {wk_weights_proj name: halves written}; it is loaded once both are.
+         self.fused_indexer_halves: dict[str, set[str]] = {}
+
+-    def load_all(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
++    def load_all(
++        self,
++        weights: Iterable[Tuple[str, torch.Tensor]],
++        *,
++        check_complete: bool = True,
++    ) -> None:
+         for name, tensor in weights:
+             self.load(name, tensor)
+-        self.finish()
++        if check_complete:
++            self.finish()
+
+     def _load(self, name: str, tensor: torch.Tensor, *args) -> None:
+         param = self.params[name]

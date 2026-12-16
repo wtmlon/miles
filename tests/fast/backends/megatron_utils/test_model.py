@@ -302,6 +302,104 @@ class TestTrainOneStepFaultHook:
         assert allreduce_log == []
 
 
+@pytest.mark.parametrize("failure", ["metadata", "model", "plan"])
+def test_replay_scope_restores_each_stage_after_forward_error(monkeypatch, failure):
+    from miles.backends.megatron_utils import model as backend
+    from miles.utils import replay_base
+
+    routing, indexer = replay_base.RoutingReplayManager(), replay_base.IndexerReplayManager()
+    routing.stage, indexer.stage = "replay_backward", "record"
+    managers = [routing, indexer]
+    monkeypatch.setattr(replay_base, "all_replay_managers", managers)
+    args = make_trainer_args(
+        data_pad_size_multiplier=1,
+        qkv_format="thd",
+        allgather_cp=False,
+        enable_witness=False,
+        seq_length=8,
+        decoder_seq_length=8,
+        micro_batch_size=1,
+        enable_mtp_training=False,
+        loss_type="policy_loss",
+        use_sampling_support_replay=False,
+    )
+    batch = dict(tokens=torch.zeros(1, 4), input_loss_masks=torch.zeros(1, 4), multimodal_train_inputs=None)
+    dumper = Mock()
+    dumper.wrap_forward_step.side_effect = lambda fn: fn
+    monkeypatch.setattr(backend, "get_batch", lambda *a, **kw: batch)
+    monkeypatch.setattr(backend, "get_model_config", lambda model: None)
+
+    def fail(*args, **kwargs):
+        assert [m.stage for m in managers] == ["replay_forward"] * 2
+        raise RuntimeError("injected forward failure")
+
+    monkeypatch.setattr(backend, "get_packed_seq_params", fail if failure == "metadata" else lambda *a: None)
+    model = Mock(side_effect=fail)
+    model.build_schedule_plan.side_effect = fail
+
+    def engine(*, forward_step_func, **kwargs):
+        forward_step_func(Mock(), model, return_schedule_plan=failure == "plan")
+
+    monkeypatch.setattr(backend, "get_forward_backward_func", lambda: engine)
+    with pytest.raises(RuntimeError, match="injected forward failure"):
+        backend.run_forward_backward_pass(args, dumper, [Mock()], [model], 1, 1)
+    assert [m.stage for m in managers] == ["replay_backward", "record"]
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_router_padding_forward_kwargs(monkeypatch, scheduled):
+    from miles.backends.megatron_utils import model as backend
+
+    args = make_trainer_args(
+        data_pad_size_multiplier=1,
+        qkv_format="thd",
+        allgather_cp=False,
+        enable_witness=False,
+        use_rollout_entropy=False,
+        custom_megatron_before_log_prob_hook_path=None,
+        seq_length=8,
+        decoder_seq_length=8,
+        micro_batch_size=1,
+        enable_mtp_training=False,
+        loss_type="policy_loss",
+        use_sampling_support_replay=False,
+    )
+    batch = dict(
+        tokens=torch.zeros(1, 4, dtype=torch.long),
+        input_loss_masks=torch.tensor([[0, 1, 0, 0]]),
+        multimodal_train_inputs=None,
+        unconcat_tokens=[],
+        total_lengths=[3],
+        response_lengths=[2],
+    )
+    if scheduled:
+        batch["padding_mask"] = torch.tensor([[False, False, False, True]])
+    dumper = Mock()
+    dumper.wrap_forward_step.side_effect = lambda fn: fn
+    monkeypatch.setattr(backend, "DumperMegatronUtil", lambda *a, **kw: dumper)
+    monkeypatch.setattr(backend, "get_model_config", lambda model: Mock(timers=None))
+    monkeypatch.setattr(backend, "get_batch", lambda *a, **kw: batch)
+    monkeypatch.setattr(backend, "get_packed_seq_params", lambda *a, **kw: None)
+    monkeypatch.setattr(backend, "mpu", FakeMpu())
+    model = Mock()
+    for mode in ("score", "train", "plan"):
+
+        def engine(*, forward_step_func, plan=mode == "plan", **kwargs):
+            forward_step_func(Mock(), model, return_schedule_plan=plan)
+            return []
+
+        monkeypatch.setattr(backend, "get_forward_backward_func", lambda engine=engine: engine)
+        if mode == "score":
+            backend.forward_only(Mock(), args, [model], [Mock()], [1], rollout_id=0)
+        else:
+            backend.run_forward_backward_pass(args, dumper, [Mock()], [model], 1, 1)
+        call = (model.build_schedule_plan if mode == "plan" else model).call_args.kwargs
+        assert call["loss_mask"] is batch["input_loss_masks"]
+        assert ("padding_mask" in call) == scheduled
+        if scheduled:
+            assert call["padding_mask"] is batch["padding_mask"]
+
+
 def test_forward_only_omits_sampling_mask_for_callbacks_that_do_not_replay_sampling_support(monkeypatch):
     from miles.backends.megatron_utils import model as model_module
 

@@ -335,7 +335,7 @@ def _compressed_attention(config: Any, layer: int) -> LayerFlops:
     attention = LayerFlops(projections, (KeyTerm(per_key, cap=window),))
     if ratio == 0:
         return attention
-    if _first(config, "kv_source_layer_ids") is not None:
+    if _first(config, "kv_source_layer_ids"):  # SGLang's ERNIE 5.5 config carries an empty tuple
         return attention + _shared_compressed_attention(config, layer, ratio)
     if ratio != _INDEXED_COMPRESSION_RATIO:
         return attention + LayerFlops(4 * hidden * head_dim, (KeyTerm(per_key, pool=ratio),))

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any
@@ -142,7 +143,7 @@ def init_process_group(
 def distributed_masked_whiten(
     values: torch.Tensor,
     mask: torch.Tensor,
-    process_group: dist.ProcessGroup | None = None,
+    process_group: dist.ProcessGroup | Sequence[dist.ProcessGroup] | None = None,
     shift_mean: bool = True,
     epsilon: float = 1e-8,
 ):
@@ -156,7 +157,8 @@ def distributed_masked_whiten(
     Args:
         values (torch.Tensor): The local tensor of values to whiten.
         mask (torch.Tensor): The local mask corresponding to the values.
-        process_group: The process group for all_reduce.
+        process_group: The process group for all_reduce, or groups ordered inner to
+                      outer whose product spans the participants (e.g. DP x CP).
                       If None, uses the default world group.
         shift_mean (bool): If True, the output is zero-mean. Defaults to True.
         epsilon (float): A small value for numerical stability.
@@ -170,18 +172,23 @@ def distributed_masked_whiten(
     local_mask_sum = mask.sum()
 
     stats_tensor = torch.tensor(
-        [local_sum, local_sum_sq, local_mask_sum],
+        [local_sum, local_sum_sq, local_mask_sum, values.numel()],
         device=values.device,
         dtype=torch.float32,
     )
 
-    # Aggregate via all_reduce within the DP group
-    GeneralPGUtil.create(process_group).all_reduce(stats_tensor, process_group, op=dist.ReduceOp.SUM)
+    groups = process_group if isinstance(process_group, (list, tuple)) else [process_group]
+    for group in groups:
+        GeneralPGUtil.create(group).all_reduce(stats_tensor, group, op=dist.ReduceOp.SUM)
 
     # Calculate global stats from aggregated results
-    global_sum, global_sum_sq, global_mask_sum = stats_tensor
+    global_sum, global_sum_sq, global_mask_sum, global_rows = stats_tensor
 
     if global_mask_sum.item() == 0:
+        # A padded CP shard can be empty on every DP replica. Distinguish it
+        # from a nonempty group whose response rows are all masked.
+        if global_rows.item() == 0:
+            return values
         raise ValueError("The global mask sum across all participating GPUs is zero.")
 
     global_mean = global_sum / global_mask_sum

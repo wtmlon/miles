@@ -1,0 +1,2 @@
+### 0
+mkdir -p /root/paddlejob/pfsl3-rl-public/liuting19/miles_ernie55_live_sync/data && python3 <REPO_ROOT>/examples/ernie55/make_dapo_math_miles.py /root/paddlejob/pfsl3-rl-public/paddlerl/data/dapo_math_17k_paddlerl_40k_messages.jsonl /root/paddlejob/pfsl3-rl-public/liuting19/miles_ernie55_live_sync/data/dapo-math-17k-miles.jsonl

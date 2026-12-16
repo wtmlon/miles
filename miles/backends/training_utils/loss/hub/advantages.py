@@ -1,9 +1,10 @@
 from argparse import Namespace
+from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
 
-from miles.backends.training_utils.data.context_parallel import get_logits_and_tokens_offset_with_cp
+from miles.backends.training_utils.data.context_parallel import get_local_response_loss_masks
 from miles.backends.training_utils.loss.hub.math_utils import (
     get_advantages_and_returns_batch,
     get_grpo_returns,
@@ -24,6 +25,8 @@ def compute_advantages(
     response_lengths: list[int],
     values: list[torch.Tensor] | None = None,
     max_seq_lens: list[int] | None = None,
+    *,
+    thd_padded_lengths: Sequence[int] | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Dispatch to the configured advantage estimator.
 
@@ -45,7 +48,7 @@ def compute_advantages(
         values: `None` or list length `B`; `values[i]` has shape `[C_i]`. PPO requires this input.
         max_seq_lens: `None` or list length `B`; `max_seq_lens[i] = P_i`. Required for BSHD with CP.
 
-    `C_i = R_i` when CP size is 1. With CP size greater than 1, `0 <= C_i <= R_i`; `C_i` can be zero and can differ across ranks. THD partitions a sequence of length `T_i`, while BSHD partitions the padded maximum sequence length, so the two formats do not guarantee the same `C_i`.
+    `C_i = R_i` when CP size is 1. With CP size greater than 1, `0 <= C_i <= R_i`; `C_i` can be zero and can differ across ranks. THD partitions the scheduled slot in `thd_padded_lengths` if present, otherwise `T_i`, while BSHD partitions the padded maximum sequence length, so the two formats do not guarantee the same `C_i`.
 
     Returns:
         `advantages`: List length `B`; `advantages[i]` has shape `[C_i]`.
@@ -74,6 +77,7 @@ def compute_advantages(
             max_seq_lens=max_seq_lens,
             loss_masks=loss_masks,
             gamma=args.gamma,
+            thd_padded_lengths=thd_padded_lengths,
             lambd=args.lambd,
         )
 
@@ -87,6 +91,7 @@ def compute_advantages(
             total_lengths=total_lengths,
             kl_coef=args.kl_coef,
             gamma=args.gamma,
+            thd_padded_lengths=thd_padded_lengths,
         )
         advantages = [r for r in returns]
 
@@ -114,15 +119,19 @@ def normalize_advantages(
     response_lengths: list[int],
     max_seq_lens: list[int] | None = None,
     *,
-    whiten_group: dist.ProcessGroup | None = None,
+    thd_padded_lengths: Sequence[int] | None = None,
+    whiten_group: dist.ProcessGroup | Sequence[dist.ProcessGroup] | None = None,
 ) -> list[torch.Tensor]:
-    """Whiten advantages across the DP group using `loss_masks` for weighting.
+    """Whiten advantages across the DP x CP group using `loss_masks` for weighting.
 
-    Under CP > 1 the mask is sliced to this rank's tokens; when the local
-    mask is empty the inputs pass through unchanged. Output shapes match
-    `advantages`. `whiten_group` is the data-parallel group the statistics
-    reduce over; None is the effective DP group, whose backend reduces device
-    tensors (a caller with host-resident advantages passes its gloo group).
+    Each CP rank holds a different slice of every response, so the statistics
+    must span the CP ranks too, or one sample's slices are whitened with
+    different means. Under CP > 1 even a rank without local response rows
+    contributes to the group's statistics (with zero weight). Output shapes
+    match `advantages`. `whiten_group` is the group, or inner-to-outer groups,
+    the statistics reduce over; None is the effective DP x CP groups, whose
+    backend reduces device tensors (a caller with host-resident advantages
+    passes the gloo groups).
     """
     num_samples = len(advantages)
     assert len(loss_masks) == num_samples
@@ -133,53 +142,23 @@ def normalize_advantages(
 
     parallel_state = get_parallel_state()
     all_advs = torch.cat(advantages)
-    cp_size = parallel_state.cp.size
-    if cp_size == 1:
-        all_masks = torch.cat(loss_masks)
-    else:
-        mask_chunks = []
-        max_seq_lens_iter = max_seq_lens if max_seq_lens is not None else [None] * num_samples
-        for total_len, response_len, full_mask, max_seq_len in zip(
-            total_lengths, response_lengths, loss_masks, max_seq_lens_iter, strict=True
-        ):
-            prompt_len = total_len - response_len
-
-            _, _, _, token_offsets = get_logits_and_tokens_offset_with_cp(
-                total_len, response_len, args.qkv_format, max_seq_len
-            )
-
-            # Convert global offsets to response-space offsets
-            (s0, e0), (s1, e1) = token_offsets
-            res_s0, res_e0 = max(0, s0 - prompt_len), max(0, e0 - prompt_len)
-            res_s1, res_e1 = max(0, s1 - prompt_len), max(0, e1 - prompt_len)
-
-            local_mask_parts = []
-            if res_e0 > res_s0:
-                local_mask_parts.append(full_mask[res_s0:res_e0])
-            if res_e1 > res_s1:
-                local_mask_parts.append(full_mask[res_s1:res_e1])
-
-            # Concatenate the parts to form the final mask chunk for this rank and this sequence
-            local_mask_chunk = (
-                torch.cat(local_mask_parts)
-                if local_mask_parts
-                else torch.tensor([], device=all_advs.device, dtype=full_mask.dtype)
-            )
-            mask_chunks.append(local_mask_chunk)
-
-        all_masks = torch.cat(mask_chunks)
-
-    if all_masks.numel() > 0:
-        assert (
-            all_advs.size() == all_masks.size()
-        ), f"Shape mismatch before whitening: advantages {all_advs.size()}, masks {all_masks.size()}"
-        whitened_advs_flat = distributed_masked_whiten(
-            all_advs,
-            all_masks,
-            process_group=parallel_state.effective_dp.group if whiten_group is None else whiten_group,
-            shift_mean=True,
-        )
-        chunk_lengths = [chunk.size(0) for chunk in advantages]
-        advantages = list(torch.split(whitened_advs_flat, chunk_lengths))
-
-    return advantages
+    local_masks = get_local_response_loss_masks(
+        total_lengths,
+        response_lengths,
+        loss_masks,
+        args.qkv_format,
+        max_seq_lens,
+        thd_padded_lengths=thd_padded_lengths,
+    )
+    all_masks = torch.cat(local_masks)
+    assert (
+        all_advs.size() == all_masks.size()
+    ), f"Shape mismatch before whitening: advantages {all_advs.size()}, masks {all_masks.size()}"
+    whitened_advs_flat = distributed_masked_whiten(
+        all_advs,
+        all_masks,
+        process_group=parallel_state.effective_dp_cp.groups_inner_to_outer if whiten_group is None else whiten_group,
+        shift_mean=True,
+    )
+    chunk_lengths = [chunk.size(0) for chunk in advantages]
+    return list(torch.split(whitened_advs_flat, chunk_lengths))
