@@ -11,6 +11,7 @@ from megatron.training.global_vars import get_args
 
 from miles.utils.ft_utils.process_group_utils import GroupInfo
 
+from ..training_utils.data.rollout import ThdRowBudget
 from ..training_utils.parallel import ParallelState, get_parallel_state
 
 logger = logging.getLogger(__name__)
@@ -162,3 +163,27 @@ def get_packed_seq_params(
 
     batch["packed_seq_params"] = packed_seq_params
     return packed_seq_params
+
+
+# MoK addresses routed activations as one `num_local_tokens` block per expert-parallel rank, identical
+# across the group: at least this many tokens and a multiple of this alignment (mok.functional).
+_MOK_MIN_LOCAL_TOKENS = 512
+_MOK_LOCAL_TOKENS_ALIGNMENT = 256
+
+
+def get_thd_row_budget(model_config, args: Namespace) -> ThdRowBudget | None:
+    """The local THD rows a MoK MoE layer needs per micro batch, or None without the MoK megakernel."""
+    if (
+        getattr(model_config, "moe_megakernel_backend", None) != "mok"
+    ):  # config-access-exempt: optional MoK field varies by Megatron SDK version
+        return None
+    if args.qkv_format != "thd" or args.allgather_cp:
+        raise ValueError("MoK training needs --qkv-format thd without --allgather-cp")
+    # Under sequence parallelism each TP rank's MoE layer holds 1/TP of the rows.
+    tokens_per_row = model_config.tensor_model_parallel_size if model_config.sequence_parallel else 1
+    capacity = (model_config.moe_megakernel_backend_config or {}).get("max_local_tokens")
+    return ThdRowBudget(
+        multiple=_MOK_LOCAL_TOKENS_ALIGNMENT * tokens_per_row,
+        minimum=_MOK_MIN_LOCAL_TOKENS * tokens_per_row,
+        capacity=None if capacity is None else capacity * tokens_per_row,
+    )

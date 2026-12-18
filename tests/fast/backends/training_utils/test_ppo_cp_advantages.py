@@ -1,13 +1,12 @@
 from argparse import Namespace
 
-import pytest
 import torch
 import torch.distributed as dist
 from tests.ci.ci_register import register_cpu_ci
 from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.backends.training_utils.data.context_parallel import all_gather_with_cp, slice_log_prob_with_cp
-from miles.backends.training_utils.loss.hub.advantages import compute_advantages, normalize_advantages
+from miles.backends.training_utils.loss.hub.advantages import compute_advantages
 from miles.backends.training_utils.loss.objective import compute_advantages_and_returns
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState, set_parallel_state
 
@@ -300,109 +299,3 @@ def _worker_reused_zero_kl(rank: int, world_size: int, port: int) -> None:
 
 def test_reused_zero_kl_matches_single_rank_baseline_with_context_parallelism() -> None:
     run_multiprocess(_worker_reused_zero_kl)
-
-
-def _worker_scheduled_advantages(rank: int, world_size: int, port: int) -> None:
-    init_gloo(rank, world_size, port=port)
-    try:
-        for estimator, gamma in [("ppo", 0.0), ("ppo", 0.9), ("reinforce_plus_plus", 0.9)]:
-            args = Namespace(
-                advantage_estimator=estimator,
-                use_rollout_logprobs=False,
-                skip_actor_forward_only=False,
-                kl_coef=0.1,
-                kl_loss_type="k1",
-                gamma=gamma,
-                lambd=0.8,
-                qkv_format="thd",
-                use_opd=False,
-                normalize_advantages=False,
-            )
-            totals, slots = [13, 10, 7], [32, 32, 64]
-            masks = [torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0, 0.0]) for _ in totals]
-            if estimator == "ppo":
-                masks[-1].zero_()
-            scores = torch.arange(1.0, 7.0)
-            data = dict(
-                total_lengths=totals,
-                response_lengths=[6] * 3,
-                rewards=[10.0, 20.0, 30.0],
-                loss_masks=masks,
-                log_probs=[scores.clone() for _ in totals],
-                ref_log_probs=[torch.zeros(6) for _ in totals],
-                values=[scores * 0.5 for _ in totals],
-            )
-            set_parallel_state(_parallel_state())
-            compute_advantages_and_returns(args, data)
-            if gamma == 0:
-                torch.testing.assert_close(data["returns"][0], torch.tensor([-0.1, 0.0, -0.3, 0.0, 9.5, 0.0]))
-            # Independent CP2 oracle: natural logit positions, with chunks of slot/4 rows.
-            rows = []
-            for total, slot in zip(totals, slots, strict=True):
-                chunk = (torch.arange(6) + total - 7) // (slot // 4)
-                rows.append((chunk == rank) | (chunk == 3 - rank))
-            assert [int(m.sum()) for m in rows] == [[2, 5, 6], [4, 1, 0]][rank]
-            local = dict(data, thd_padded_lengths=slots)
-            for key in ("log_probs", "ref_log_probs", "values"):
-                local[key] = [x[m] for x, m in zip(data[key], rows, strict=True)]
-            set_parallel_state(_parallel_state(rank, world_size))
-            compute_advantages_and_returns(args, local)
-            for key in ("advantages", "returns"):
-                for part, full, mask in zip(local[key], data[key], rows, strict=True):
-                    torch.testing.assert_close(part, full[mask])
-
-        # Now WORLD represents two DP peers at the same simulated CP16 rank.
-        state = _parallel_state()
-        state.cp = GroupInfo(rank=1, size=16, group=None)
-        state.intra_dp = GroupInfo(rank=rank, size=world_size, group=dist.group.WORLD)
-        set_parallel_state(state)
-        args = Namespace(qkv_format="thd")
-
-        def whiten(total, values, mask):
-            return normalize_advantages(
-                args, [values], [mask], [total], [6], thd_padded_lengths=[8192], whiten_group=dist.group.WORLD
-            )[0]
-
-        empty = torch.empty(0)
-        mask = torch.tensor([0.0, 1.0, 1.0, 0.0, 1.0, 0.0])
-        values = torch.tensor([1.0, 2.0, 3.0, 4.0]) if rank else empty
-        result = whiten(261 if rank else 71, values, mask)
-        torch.testing.assert_close(result, (values - 2) / (2**0.5))
-        assert whiten(71, empty, mask).numel() == 0
-        with pytest.raises(ValueError, match="global mask sum"):
-            whiten(261 if rank else 71, values, torch.zeros(6))
-        dist.barrier()
-    finally:
-        dist.destroy_process_group()
-
-
-def test_scheduled_thd_advantages_and_empty_dp_shards() -> None:
-    run_multiprocess(_worker_scheduled_advantages)
-
-
-@pytest.mark.parametrize("estimator", ["grpo", "gspo"])
-def test_scheduled_zero_kl_response_ownership(monkeypatch, estimator):
-    from miles.backends.training_utils import parallel
-
-    args = Namespace(
-        advantage_estimator=estimator,
-        skip_actor_forward_only=True,
-        use_rollout_logprobs=False,
-        qkv_format="thd",
-        use_opd=False,
-        normalize_advantages=False,
-        kl_coef=0.0,
-    )
-    for rank in range(16):
-        monkeypatch.setattr(parallel, "_parallel_state", _parallel_state(rank, 16))
-        data = dict(
-            total_lengths=[4098],
-            response_lengths=[3001],
-            thd_padded_lengths=[131072],
-            loss_masks=[torch.ones(3001)],
-            rewards=[2.0],
-        )
-        compute_advantages_and_returns(args, data)
-        expected = torch.full((({0: 3000, 1: 1}.get(rank, 0)),), 2.0)
-        for key in ("advantages", "returns"):
-            torch.testing.assert_close(data[key][0], expected)

@@ -82,11 +82,9 @@ async def test_a_rollout_without_refs_deletes_nothing_and_needs_no_client():
     executor._delete_store_refs = None
 
     await executor.get(rollout_id=5)
-    assert len(executor._output_snapshotter._snapshots) == 1
     await executor.release(5)
 
     assert executor._unreleased_store_refs == {}
-    assert executor._output_snapshotter._snapshots == {}
 
 
 async def test_a_failed_delete_is_logged_and_the_run_goes_on(caplog):

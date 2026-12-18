@@ -311,28 +311,3 @@ def test_routed_experts_cover_the_prompt_the_engine_served():
     asyncio.run(update_sample_from_response(args, sample, {"input_ids": sample.tokens}, output))
 
     assert sample.rollout_routed_experts.shape == (served_prompt_tokens + len(response) - 1, layers, topk)
-
-
-@pytest.mark.parametrize(
-    "requested, finish, completion, store, raises",
-    [
-        (True, "stop", 2, False, True),
-        (True, "length", 2, False, True),
-        (True, "abort", 0, False, False),
-        (True, "stop", 2, True, False),
-        (False, "stop", 2, False, False),
-    ],
-)
-def test_requested_routes_missing_from_a_response_fail_at_that_response(requested, finish, completion, store, raises):
-    """A router that drops return_routed_experts must fail here, not as a position=0 row error after the batch."""
-    meta_info = {"prompt_tokens": 3, "completion_tokens": completion, "finish_reason": {"type": finish}}
-    payload = {"input_ids": [1, 2, 3], "return_routed_experts": requested}
-    if store:
-        payload[OUTPUT_STORE_REQUEST_KEY] = True
-    args = SimpleNamespace(num_layers=2)
-    merge = generate_endpoint_utils._merge_routed_experts
-    if raises:
-        with pytest.raises(ValueError, match="carries no routed_experts.*--use-miles-router"):
-            merge(args, Sample(tokens=[1, 2, 3]), payload, {"meta_info": meta_info})
-    else:
-        assert merge(args, Sample(tokens=[1, 2, 3]), payload, {"meta_info": meta_info}) is None

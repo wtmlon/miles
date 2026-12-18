@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from miles.backends.training_utils.data.context_parallel import CPLayout, take_ranges, validate_thd_pack_alignment
+from miles.backends.training_utils.data.context_parallel import CPLayout, take_ranges
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.output_store.plan import ForwardSegments, RowRead, StorePlanError, is_segments_column
 from miles.utils.replay_base import BaseReplayManager
@@ -77,7 +77,7 @@ def attach_replay_data(
 ):
     """Load rollout replay tensors into `manager`'s replay queues, one micro batch per `fill(index)`.
 
-    `rollout_data[manager.data_key]` contains one tensor (or a leased Full-60 NumPy array) per sample with shape
+    `rollout_data[manager.data_key]` contains one tensor per sample with shape
     `[num_tokens - 1, num_streams, topk]`, or, from the output store, each sample's
     `ForwardSegments`, whose rows this rank reads per micro batch from `output_store`.
     Micro batch `index` holds the samples the log-prob and train forwards see as their
@@ -99,12 +99,6 @@ def attach_replay_data(
         raise ValueError(f"{data_key} is required in rollout_data for replay.")
 
     order = data_iterator[0].microbatch_indices(sum(num_microbatches))
-    # The EP collective already ran in shard preprocessing. Never call it on the replay worker.
-    slots = rollout_data.get("thd_padded_lengths")
-    if slots is not None:
-        if len(slots) != len(rollout_data["tokens"]):
-            raise ValueError("Replay needs one THD padded length per shard sample")
-        slots = tuple(slots)
     column = rollout_data[data_key]
     from_store = is_segments_column(column)
     if from_store:
@@ -157,19 +151,9 @@ def attach_replay_data(
             max_seq_len=max_seq_len,
             pad_size=pad_size,
         )
-        batch_slots = [slots[j] for j in order[index]] if slots is not None else None
-        local_ranges = layout.local_ranges([t.size(0) for t in tokens], thd_padded_lengths=batch_slots)
-        if batch_slots is not None:
-            validate_thd_pack_alignment(batch_slots, cp_size=layout.cp_size, pad_size=pad_size)
+        local_ranges = layout.local_ranges([t.size(0) for t in tokens])
         if from_store:
             rows = _read_local_rows(manager.read_slot, samples, local_ranges, blocks=blocks)
-        elif batch_slots is not None:
-            # A short sample can inherit a 256K slot. Materialize only local rows of this PP stage,
-            # not a global padded [256K, all layers, topk] tensor on every replay worker.
-            rows = [
-                [_local_inline_block(sample, ranges, block) for block in blocks]
-                for sample, ranges in zip(samples, local_ranges, strict=True)
-            ]
         else:
             # zstd rollout rows are uint8/int16; the -1 padding and torch.gather need at least int32
             samples = [s.to(torch.promote_types(s.dtype, torch.int32)) for s in samples]
@@ -181,10 +165,12 @@ def attach_replay_data(
             # A copy: store rows are views of a slot the next micro batch overwrites.
             kept_rows.update((j, torch.cat(r, dim=1)) for j, r in zip(order[index], rows, strict=True) if r)
 
-        replay_data = [pack([r[i] for r in rows], layout, pad_size) for i in range(len(blocks))]
+        # A ThdRowBudget pads the token pack to an agreed row count; the replay rows follow it.
+        local_rows = None if data_iterator[0].thd_local_rows is None else data_iterator[0].thd_local_rows[index]
+        replay_data = [pack([r[i] for r in rows], layout, pad_size, local_rows) for i in range(len(blocks))]
         manager.register_replay_list_func(manager.replays, replay_data, blocks=blocks)
 
-    def pack(replay_data, layout, pad_size):
+    def pack(replay_data, layout, pad_size, local_rows=None):
         """One block's rows of the micro batch's samples, in the token layout its forward consumes."""
         if qkv_format == "bshd":
             replay_data = torch.stack(replay_data, dim=0)
@@ -204,6 +190,8 @@ def attach_replay_data(
                     offset += r.shape[0] * layout.cp_size
             replay_data = torch.cat(replay_data, dim=0)
             pad = (pad_size - replay_data.size(0) % pad_size) % pad_size
+            if local_rows is not None:
+                pad = local_rows - replay_data.size(0)
             if pad != 0:
                 replay_data = pad_func(replay_data, pad)
 
@@ -226,29 +214,6 @@ def attach_replay_data(
             del rollout_data[data_key]
 
     manager.attach(fill, len(order), finish)
-
-
-def _local_inline_block(
-    sample: torch.Tensor | np.ndarray, ranges: Sequence[tuple[int, int]], block: tuple[int, int]
-) -> torch.Tensor:
-    start, end = block
-    if not 0 <= start < end <= sample.shape[1]:
-        raise ValueError("Replay block is outside the available inline streams")
-    shape = (sum(b - a for a, b in ranges), end - start, sample.shape[2])
-    if isinstance(sample, np.ndarray):
-        # All validated Full-60 route dtypes fit int32. Copy from immutable store
-        # memory directly into the final local buffer, including dtype promotion.
-        local = torch.full(shape, -1, dtype=torch.int32, device="cpu")
-        target = local.numpy()
-    else:
-        local = sample.new_full(shape, -1, dtype=torch.promote_types(sample.dtype, torch.int32))
-        target = local
-    offset = 0
-    for a, b in ranges:
-        source = sample[a:b, start:end]
-        target[offset : offset + source.shape[0]] = source
-        offset += b - a
-    return local
 
 
 def _read_local_rows(

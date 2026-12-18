@@ -3,7 +3,6 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -13,21 +12,6 @@ from miles.backends.training_utils.parallel import get_parallel_state
 logger = logging.getLogger(__name__)
 
 
-def validate_thd_pack_alignment(slots: Sequence[int], *, cp_size: int, pad_size: int) -> None:
-    """A scheduled pack must not acquire another document after its final tail pad."""
-    if sum(slots) % (cp_size * pad_size):
-        raise ValueError("Explicit THD slots must not require another pack-level padding document")
-
-
-def _thd_slot_length(length: int, padded_length: int | None, cp_size: int) -> int:
-    """An explicit THD slot is already EP-aligned; never round or truncate it locally."""
-    if padded_length is None:
-        return length
-    if type(padded_length) is not int or padded_length < length or padded_length % (2 * cp_size):
-        raise ValueError("THD padded length must cover all rows and split into equal zigzag chunks")
-    return padded_length
-
-
 def get_logits_and_tokens_offset_with_cp(
     total_length: int,
     response_length: int,
@@ -35,8 +19,6 @@ def get_logits_and_tokens_offset_with_cp(
     max_seq_len: int | None = None,
     cp_rank: int | None = None,
     cp_size: int | None = None,
-    *,
-    thd_padded_length: int | None = None,
 ):
     """
     All offsets start from the begining of the prompt.
@@ -52,9 +34,7 @@ def get_logits_and_tokens_offset_with_cp(
 
     prompt_length = total_length - response_length
     if qkv_format == "thd":
-        # Padding changes row ownership, never the true response interval.
-        slot_length = _thd_slot_length(total_length, thd_padded_length, cp_size)
-        chunk_size = (slot_length + 2 * cp_size - 1) // (2 * cp_size)
+        chunk_size = (total_length + 2 * cp_size - 1) // (2 * cp_size)
     else:
         assert max_seq_len is not None, "max_seq_len must be provided for qkv_format=bshd"
         chunk_size = (max_seq_len + 2 * cp_size - 1) // (2 * cp_size)
@@ -101,7 +81,6 @@ def iter_local_response_rows(
     allgather_cp: bool,
     max_seq_lens: list[int] | None = None,
     include_response_indices: bool,
-    thd_padded_lengths: Sequence[int] | None = None,
 ) -> Iterator[LocalResponseRows]:
     """Per sample, the rows of this rank's ``[num_rows, V]`` logits that score its response.
 
@@ -109,10 +88,6 @@ def iter_local_response_rows(
     at most one run of it; under zigzag CP it holds two, one per zigzag half, and either may be empty.
     """
     cp = get_parallel_state().cp
-    if thd_padded_lengths is not None and (
-        len(thd_padded_lengths) != len(total_lengths) or qkv_format != "thd" or allgather_cp or cp.size <= 1
-    ):
-        raise ValueError("Expected one THD padded length per zigzag CP sample")
     slot_start = 0  # first local row of the sample's slot, without CP or under zigzag CP
     seq_start = 0  # first global token of the sample, under all-gather CP
     for i, (tokens, total_length, response_length) in enumerate(
@@ -152,7 +127,6 @@ def iter_local_response_rows(
                 response_length=response_length,
                 qkv_format=qkv_format,
                 max_seq_len=max_seq_len,
-                thd_padded_length=thd_padded_lengths[i] if thd_padded_lengths is not None else None,
                 include_response_indices=include_response_indices,
             )
             slot_start += slot_rows
@@ -209,19 +183,11 @@ def _response_rows_allgather_cp(
 
 
 def _response_rows_zigzag_cp(
-    tokens,
-    *,
-    slot_start,
-    total_length,
-    response_length,
-    qkv_format,
-    max_seq_len,
-    include_response_indices,
-    thd_padded_length=None,
+    tokens, *, slot_start, total_length, response_length, qkv_format, max_seq_len, include_response_indices
 ) -> tuple[LocalResponseRows, int]:
     """Two runs, one per zigzag half, and the number of local rows the sample's slot takes."""
     chunk_size, chunks_offset, logits_offset, tokens_offset = get_logits_and_tokens_offset_with_cp(
-        total_length, response_length, qkv_format, max_seq_len, thd_padded_length=thd_padded_length
+        total_length, response_length, qkv_format, max_seq_len
     )
     row_ranges = tuple(
         _zigzag_half_rows(half_start, logits_offset[half], chunks_offset[half][0])
@@ -257,13 +223,11 @@ def _slice_loss_mask_for_local_cp(
     loss_mask: torch.Tensor,
     qkv_format: str,
     max_seq_len: int | None,
-    *,
-    thd_padded_length: int | None = None,
 ) -> torch.Tensor:
     """Slice a per-sample response loss mask into this CP rank's local zigzag layout."""
     prompt_length = total_length - response_length
     _, _, _, tokens_offset = get_logits_and_tokens_offset_with_cp(
-        total_length, response_length, qkv_format, max_seq_len, thd_padded_length=thd_padded_length
+        total_length, response_length, qkv_format, max_seq_len
     )
     mask_0 = loss_mask[tokens_offset[0][0] - prompt_length : tokens_offset[0][1] - prompt_length]
     mask_1 = loss_mask[tokens_offset[1][0] - prompt_length : tokens_offset[1][1] - prompt_length]
@@ -276,13 +240,9 @@ def slice_loss_masks_for_local_cp(
     response_lengths: list[int],
     qkv_format: str = "thd",
     max_seq_lens: list[int] | None = None,
-    *,
-    thd_padded_lengths: Sequence[int] | None = None,
 ) -> list[torch.Tensor]:
     """Backward-compatible wrapper for local CP response mask slicing."""
-    return get_local_response_loss_masks(
-        total_lengths, response_lengths, loss_masks, qkv_format, max_seq_lens, thd_padded_lengths=thd_padded_lengths
-    )
+    return get_local_response_loss_masks(total_lengths, response_lengths, loss_masks, qkv_format, max_seq_lens)
 
 
 def get_sum_of_sample_mean(
@@ -293,7 +253,6 @@ def get_sum_of_sample_mean(
     qkv_format: str = "thd",
     max_seq_lens: list[int] | None = None,
     *,
-    thd_padded_lengths: Sequence[int] | None = None,
     denominators: list[torch.Tensor] | torch.Tensor | None = None,
 ) -> Callable[[torch.Tensor], torch.Tensor]:
     """Calculate correct sample mean for CP; ``denominators`` overrides each
@@ -302,20 +261,59 @@ def get_sum_of_sample_mean(
     if denominators is None:
         denominators = [m.sum() for m in loss_masks]
 
-    # Divide by the full response mask sum, never a rank-local or padded row count.
-    local_masks = get_local_response_loss_masks(
-        total_lengths, response_lengths, loss_masks, qkv_format, max_seq_lens, thd_padded_lengths=thd_padded_lengths
-    )
-    lengths = response_lengths if get_parallel_state().cp.size == 1 else [mask.size(0) for mask in local_masks]
+    parallel_state = get_parallel_state()
+    cp_size = parallel_state.cp.size
+    if cp_size == 1:
 
-    def sum_of_sample_mean(x: torch.Tensor) -> torch.Tensor:
-        return sum(
-            (part * mask).sum() / torch.clamp_min(denominator, 1)
-            for part, mask, denominator in zip(x.split(lengths, dim=0), local_masks, denominators, strict=True)
-        )
+        def sum_of_sample_mean(x: torch.Tensor) -> torch.Tensor:
+            return sum(
+                [
+                    (x_i * loss_mask_i).sum() / torch.clamp_min(denominator, 1)
+                    for x_i, loss_mask_i, denominator in zip(
+                        x.split(response_lengths, dim=0), loss_masks, denominators, strict=True
+                    )
+                ]
+            )
 
-    def sum_of_token(x: torch.Tensor) -> torch.Tensor:
-        return sum((part * mask).sum() for part, mask in zip(x.split(lengths, dim=0), local_masks, strict=True))
+        def sum_of_token(x: torch.Tensor) -> torch.Tensor:
+            return sum(
+                [
+                    (x_i * loss_mask_i).sum()
+                    for x_i, loss_mask_i in zip(x.split(response_lengths, dim=0), loss_masks, strict=True)
+                ]
+            )
+
+    else:
+        cp_chunk_lengths = []
+        chunked_loss_masks = []
+        for i, (total_length, response_length, loss_mask) in enumerate(
+            zip(total_lengths, response_lengths, loss_masks, strict=True)
+        ):
+            max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
+            chunked_loss_masks.append(
+                _slice_loss_mask_for_local_cp(total_length, response_length, loss_mask, qkv_format, max_seq_len)
+            )
+            cp_chunk_lengths.append(chunked_loss_masks[i].size(0))
+
+        def sum_of_sample_mean(x: torch.Tensor) -> torch.Tensor:
+            return sum(
+                [
+                    (x_i * chunked_loss_mask).sum() / torch.clamp_min(denominator, 1)
+                    for x_i, chunked_loss_mask, denominator in zip(
+                        x.split(cp_chunk_lengths, dim=0), chunked_loss_masks, denominators, strict=True
+                    )
+                ]
+            )
+
+        def sum_of_token(x: torch.Tensor) -> torch.Tensor:
+            return sum(
+                [
+                    (x_i * chunked_loss_mask).sum()
+                    for x_i, chunked_loss_mask in zip(
+                        x.split(cp_chunk_lengths, dim=0), chunked_loss_masks, strict=True
+                    )
+                ]
+            )
 
     return sum_of_sample_mean if not calculate_per_token_loss else sum_of_token
 
@@ -326,15 +324,9 @@ def get_local_response_loss_masks(
     loss_masks: list[torch.Tensor],
     qkv_format: str = "thd",
     max_seq_lens: list[int] | None = None,
-    *,
-    thd_padded_lengths: Sequence[int] | None = None,
 ) -> list[torch.Tensor]:
     """Return response loss masks aligned with this rank's local log-probs."""
     parallel_state = get_parallel_state()
-    if thd_padded_lengths is not None and (
-        len(thd_padded_lengths) != len(total_lengths) or qkv_format != "thd" or parallel_state.cp.size <= 1
-    ):
-        raise ValueError("Expected one THD padded length per zigzag CP sample")
     if parallel_state.cp.size == 1:
         return loss_masks
 
@@ -344,14 +336,7 @@ def get_local_response_loss_masks(
     ):
         max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
         local_masks.append(
-            _slice_loss_mask_for_local_cp(
-                total_length,
-                response_length,
-                loss_mask,
-                qkv_format,
-                max_seq_len,
-                thd_padded_length=thd_padded_lengths[i] if thd_padded_lengths is not None else None,
-            )
+            _slice_loss_mask_for_local_cp(total_length, response_length, loss_mask, qkv_format, max_seq_len)
         )
 
     return local_masks
@@ -363,8 +348,6 @@ def all_gather_with_cp(
     response_length: int,
     qkv_format: str = "thd",
     max_seq_len: int | None = None,
-    *,
-    thd_padded_length: int | None = None,
 ) -> torch.Tensor:
     """
     Gather tensors across all ranks in the context parallel group.
@@ -378,7 +361,7 @@ def all_gather_with_cp(
         return tensor
 
     _, _, logits_offset, _ = get_logits_and_tokens_offset_with_cp(
-        total_length, response_length, qkv_format, max_seq_len, thd_padded_length=thd_padded_length
+        total_length, response_length, qkv_format, max_seq_len
     )
 
     prompt_length = total_length - response_length
@@ -461,21 +444,11 @@ class CPLayout:
         """Whether the micro batch's sequences are concatenated and split once (thd all-gather CP)."""
         return self.pack_multiple is not None
 
-    def local_ranges(
-        self, lengths: Sequence[int], *, thd_padded_lengths: Sequence[int] | None = None
-    ) -> list[tuple[tuple[int, int], ...]]:
+    def local_ranges(self, lengths: Sequence[int]) -> list[tuple[tuple[int, int], ...]]:
         """Per sequence, the half-open position ranges this rank holds, in local order.
 
-        Positions at or past a sequence's length are padding. An EP plan changes
-        chunk ownership, never the natural length of the token or replay source.
+        Positions at or past a sequence's length are padding.
         """
-        if thd_padded_lengths is not None:
-            if not self.zigzag or self.max_seq_len is not None or len(thd_padded_lengths) != len(lengths):
-                raise ValueError("Expected one THD padded length per zigzag CP sample")
-            return [
-                self._split(_thd_slot_length(length, slot, self.cp_size))
-                for length, slot in zip(lengths, thd_padded_lengths, strict=True)
-            ]
         # thd all-gather CP
         if self.per_pack:
             return self._pack_ranges(lengths)
@@ -538,8 +511,6 @@ def slice_with_cp(
     qkv_format: str = "thd",
     max_seq_len: int | None = None,
     parallel_state: object | None = None,
-    *,
-    thd_padded_length: int | None = None,
 ) -> torch.Tensor:
     """
     Slice tokens into the local zigzag CP layout.
@@ -553,8 +524,7 @@ def slice_with_cp(
         cp_size=parallel_state.cp.size,
         max_seq_len=max_seq_len,
     )
-    slots = None if thd_padded_length is None else (thd_padded_length,)
-    (ranges,) = layout.local_ranges([tokens.size(0)], thd_padded_lengths=slots)
+    (ranges,) = layout.local_ranges([tokens.size(0)])
     return take_ranges(tokens, ranges, pad_value)
 
 
@@ -703,14 +673,12 @@ def allgather_cp_redistribute(
 
 
 def slice_log_prob_with_cp(
-    log_prob: list[float] | np.ndarray | torch.Tensor,
+    log_prob: list[float] | torch.Tensor,
     total_length: int,
     response_length: int,
     qkv_format: str = "thd",
     max_token_len: int | None = None,
-    *,
-    thd_padded_length: int | None = None,
-) -> list[float] | np.ndarray | torch.Tensor:
+) -> list[float] | torch.Tensor:
     assert len(log_prob) == response_length
 
     parallel_state = get_parallel_state()
@@ -721,7 +689,7 @@ def slice_log_prob_with_cp(
 
     prompt_length = total_length - response_length
     _, _, logits_offset, _ = get_logits_and_tokens_offset_with_cp(
-        total_length, response_length, qkv_format, max_token_len, thd_padded_length=thd_padded_length
+        total_length, response_length, qkv_format, max_token_len
     )
 
     chunk_1 = log_prob[logits_offset[0][0] - (prompt_length - 1) : logits_offset[0][1] - (prompt_length - 1)]
@@ -729,10 +697,8 @@ def slice_log_prob_with_cp(
 
     if isinstance(log_prob, list):
         return chunk_1 + chunk_2
-    if isinstance(log_prob, np.ndarray):
-        # Copy only the owned rows, not the full response from a shared host buffer.
-        return np.concatenate((chunk_1, chunk_2))
-    return torch.cat([chunk_1, chunk_2], dim=0)
+    else:
+        return torch.cat([chunk_1, chunk_2], dim=0)
 
 
 def assemble_log_prob_from_cp(
@@ -742,8 +708,6 @@ def assemble_log_prob_from_cp(
     cp_size: int,
     qkv_format: str = "thd",
     max_seq_len: int | None = None,
-    *,
-    thd_padded_length: int | None = None,
 ) -> torch.Tensor:
     """Inverse of `slice_log_prob_with_cp`: per-rank slices back to one response.
 
@@ -758,13 +722,7 @@ def assemble_log_prob_from_cp(
     out = torch.zeros(response_length, dtype=next(iter(chunks.values())).dtype)
     for cp_rank, chunk in chunks.items():
         _, _, logits_offset, _ = get_logits_and_tokens_offset_with_cp(
-            total_length,
-            response_length,
-            qkv_format,
-            max_seq_len,
-            cp_rank=cp_rank,
-            cp_size=cp_size,
-            thd_padded_length=thd_padded_length,
+            total_length, response_length, qkv_format, max_seq_len, cp_rank=cp_rank, cp_size=cp_size
         )
         taken = 0
         for lo, hi in logits_offset:

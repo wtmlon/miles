@@ -213,7 +213,7 @@ def _ipc_staging_bypass(offload_train: bool):
         return nullcontext()
     from torch_memory_saver import torch_memory_saver
 
-    impl = getattr(torch_memory_saver, "_impl", None)
+    impl = getattr(torch_memory_saver, "_impl", None)  # config-access-exempt: optional saver internals
     # Only the real saver exposes the active-region flag; test doubles fall through to disable().
     if impl is not None and not impl._binary_wrapper.cdll.tms_get_interesting_region():
         return nullcontext()

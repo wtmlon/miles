@@ -1,9 +1,9 @@
 import logging
 from argparse import Namespace
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -14,9 +14,7 @@ from miles.backends.training_utils.data.context_parallel import (
     slice_log_prob_with_cp,
     slice_with_cp,
     take_ranges,
-    validate_thd_pack_alignment,
 )
-from miles.backends.training_utils.data.ernie55_mok import plan_ernie55_mok_slots
 from miles.backends.training_utils.data.multimodal import expand_multimodal_rollout_data_in_place
 from miles.backends.training_utils.data.token_space_media_process import (
     TrainerProcessor,
@@ -31,19 +29,16 @@ from miles.utils.data import get_minimum_num_micro_batch_size, padded_token_coun
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
 from miles.utils.object_store import ObjectStoreGetResult
-from miles.utils.output_store.plan import RoutedExpertsSegments, is_segments_column
+from miles.utils.output_store.plan import is_segments_column
 from miles.utils.ray_utils import Box
-from miles.utils.routed_experts import ROUTED_EXPERTS_DTYPES
 from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
 from miles.utils.timer import timer
-from miles.utils.types import RolloutBatch, is_binary_loss_mask
+from miles.utils.types import RolloutBatch
 
 if TYPE_CHECKING:
     from radix_transfer_plugins import OutputStore
 
 logger = logging.getLogger(__name__)
-
-_RESPONSE_SCORE_FIELDS = ("rollout_log_probs", "teacher_log_probs", "opd_reverse_kl")
 
 
 def _rollout_logprob_dtype(args: Namespace) -> torch.dtype:
@@ -64,7 +59,6 @@ def get_rollout_data(
     output_store: "OutputStore | None" = None,
     sample_device: torch.device | None = None,
     token_space_processor: TrainerProcessor | None = None,
-    plan_full60_mok: bool = False,
 ) -> tuple[RolloutBatch, ObjectStoreGetResult]:
     """Fetch this rank's rollout shard; per-sample tokens, masks and log-probs go to `sample_device`.
 
@@ -84,11 +78,7 @@ def get_rollout_data(
     try:
         with timer("rollout_data_prepare"):
             rollout_data = prepare_rollout_data(
-                args,
-                rollout_data,
-                sample_device=sample_device,
-                token_space_processor=token_space_processor,
-                plan_full60_mok=plan_full60_mok,
+                args, rollout_data, sample_device=sample_device, token_space_processor=token_space_processor
             )
     except BaseException as error:
         # The caller only receives ownership after successful preprocessing.
@@ -97,146 +87,17 @@ def get_rollout_data(
     return rollout_data, store_get_result
 
 
-def _aligned_full60_routes(column, totals: Sequence[int]) -> bool:
-    # Full-60 has two Bridge streams per physical layer, with ten experts per routed token.
-    # Only inspect metadata here: the per-PP reads still belong to the replay worker.
-    streams, topk = 2 * 43, 10
-    stored = is_segments_column(column)
-    for routes, n in zip(column, totals, strict=True):
-        if stored:
-            if not isinstance(routes, RoutedExpertsSegments) or routes.num_rows() != n - 1:
-                return False
-            parts = routes.parts()
-            if parts[-1][1] != streams:
-                return False
-            for start, end in parts:
-                dtype, shape = routes.row_format((start, end))
-                if dtype not in ROUTED_EXPERTS_DTYPES or shape != (end - start, topk):
-                    return False
-        elif (
-            not isinstance(routes, np.ndarray)
-            or routes.shape != (n - 1, streams, topk)
-            or routes.dtype not in ROUTED_EXPERTS_DTYPES
-            or any(stride < 0 for stride in routes.strides)
-        ):
-            return False
-    return True
-
-
-def _valid_full60_scores(row, length: int, dtype: torch.dtype) -> bool:
-    """Check the whole natural response before the EP vote, including rows owned by another CP rank."""
-    if isinstance(row, torch.Tensor):
-        if row.is_meta or row.is_nested or row.is_quantized:
-            return False
-        if row.shape != (length,) or row.layout != torch.strided or row.is_complex() or row.dtype == torch.bool:
-            return False
-        return bool(torch.isfinite(row.detach().to(dtype)).all())
-    if not isinstance(row, (list, np.ndarray)):
-        return False
-    values = np.asarray(row)
-    if values.shape != (length,) or values.dtype.kind not in "iuf" or not values.dtype.isnative or values.itemsize > 8:
-        return False
-    # Ray supplies read-only NumPy rows. Avoid a writable torch alias or a
-    # full-response device transfer. A finite FP64 score can overflow in FP32.
-    with np.errstate(over="ignore"):
-        values = values.astype(np.float32, copy=False)
-    if dtype == torch.float32:
-        return bool(np.isfinite(values).all())
-    return bool(torch.isfinite(torch.from_numpy(values.copy()).to(dtype)).all())
-
-
-def _valid_full60_tokens(row, length: int) -> bool:
-    """Token ids become int64 after the vote; reject rows that would truncate, overflow or fail on one rank."""
-    if isinstance(row, torch.Tensor):
-        if row.is_meta or row.is_nested or row.is_quantized or row.layout != torch.strided:
-            return False
-        if row.shape != (length,) or row.is_floating_point() or row.is_complex() or row.dtype == torch.bool:
-            return False
-        return bool((row >= 0).all())
-    if not isinstance(row, (list, tuple, np.ndarray)):
-        return False
-    try:
-        values = np.asarray(row)
-    except (ValueError, TypeError, OverflowError):
-        return False
-    if values.shape != (length,) or values.dtype.kind not in "iu" or values.dtype.itemsize > 8:
-        return False
-    # A uint64 id at or above 2**63 would wrap negative in int64.
-    return bool((values >= 0).all()) and (values.size == 0 or int(values.max()) < 1 << 63)
-
-
-def _aligned_full60_rows(data: RolloutBatch, args: Namespace) -> bool:
-    """Validate natural rows before the fixed-size EP vote, not after CP slicing."""
-    try:
-        totals, responses = data["total_lengths"], data["response_lengths"]
-        if not all(0 <= r < n for n, r in zip(totals, responses, strict=True)):
-            return False
-        if any(not _valid_full60_tokens(row, n) for row, n in zip(data["tokens"], totals, strict=True)):
-            return False
-        if any(not is_binary_loss_mask(row, n) for row, n in zip(data["loss_masks"], responses, strict=True)):
-            return False
-        if "rollout_mask_sums" in data:
-            # The loss divides by these as float32 clamped to 1. A rollout total covers
-            # at least this sample's own supervised tokens and must stay exactly representable.
-            sums = np.asarray(data["rollout_mask_sums"])
-            if sums.shape != (len(responses),) or sums.dtype.kind not in "iu":
-                return False
-            own = [int(np.asarray(mask, dtype=np.int64).sum()) for mask in data["loss_masks"]]
-            if any(not m <= int(n) < 1 << 24 for m, n in zip(own, sums, strict=True)):
-                return False
-        for key in _RESPONSE_SCORE_FIELDS:
-            if key not in data:
-                continue
-            dtype = _rollout_logprob_dtype(args) if key == "rollout_log_probs" else torch.float32
-            if any(not _valid_full60_scores(row, n, dtype) for row, n in zip(data[key], responses, strict=True)):
-                return False
-        # Match the built-in policy loss. A custom TIS function may accept missing scores.
-        builtin_tis = (
-            getattr(args, "use_tis", False) or getattr(args, "get_mismatch_metrics", False)
-        ) and getattr(  # config-access-exempt: optional rollout CLI flag varies by experiment
-            args, "custom_tis_function_path", None
-        ) is None
-        if (
-            getattr(args, "use_rollout_logprobs", False) or builtin_tis
-        ) and "rollout_log_probs" not in data:  # config-access-exempt: optional rollout CLI flag varies by experiment
-            return False
-        if (
-            getattr(args, "use_rollout_routing_replay", False) or "rollout_routed_experts" in data
-        ):  # config-access-exempt: optional rollout CLI flag varies by experiment
-            return _aligned_full60_routes(data["rollout_routed_experts"], totals)
-    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
-        return False
-    return True
-
-
 def prepare_rollout_data(
     args: Namespace,
     rollout_data: RolloutBatch,
     *,
     sample_device: torch.device | None = None,
     token_space_processor: TrainerProcessor | None = None,
-    plan_full60_mok: bool = False,
 ) -> RolloutBatch:
     """This rank's shard, with its per-sample lists as tensors; see `get_rollout_data` for `sample_device`."""
     if sample_device is None:
         sample_device = current_platform.current_device()
     parallel_state = get_parallel_state()
-    # Precomputed DP schedules are final here, before full-response fields lose their natural order.
-    slots = None
-    if plan_full60_mok:
-        if args.qkv_format != "thd" or args.allgather_cp or args.multimodal_token_space_processing:
-            raise ValueError("Full-60 MoK requires text-only zigzag THD")
-        slots = plan_ernie55_mok_slots(
-            rollout_data.get("total_lengths", []),
-            rollout_data.get("micro_batch_indices", []),
-            rollout_data.get("num_microbatches", []),
-            num_rollouts=rollout_data.get("num_rollouts"),
-            shard_valid=rollout_data.get("num_rollouts", ()) is not None and _aligned_full60_rows(rollout_data, args),
-            score_schema=sum(1 << bit for bit, key in enumerate(_RESPONSE_SCORE_FIELDS) if key in rollout_data),
-            ep_group=parallel_state.ep.group,
-            cp_size=parallel_state.cp.size,
-        )
-        rollout_data["thd_padded_lengths"] = slots
     rollout_data["tokens"] = [torch.tensor(t, dtype=torch.long, device=sample_device) for t in rollout_data["tokens"]]
     rollout_data["loss_masks"] = [
         torch.tensor(t, dtype=torch.int, device=sample_device) for t in rollout_data["loss_masks"]
@@ -295,7 +156,7 @@ def prepare_rollout_data(
         rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
 
     # Full-response SGLang OPD fields share rollout CP slicing but retain float32 precision.
-    for key in _RESPONSE_SCORE_FIELDS:
+    for key in ("rollout_log_probs", "teacher_log_probs", "opd_reverse_kl"):
         if key in rollout_data:
             dtype = _rollout_logprob_dtype(args) if key == "rollout_log_probs" else torch.float32
             rollout_data[key] = [
@@ -306,7 +167,6 @@ def prepare_rollout_data(
                         response_length,
                         args.qkv_format,
                         rollout_data["max_seq_lens"][i] if args.qkv_format == "bshd" else None,
-                        thd_padded_length=slots[i] if slots is not None else None,
                     ),
                     device=sample_device,
                     dtype=dtype,
@@ -316,21 +176,13 @@ def prepare_rollout_data(
                         rollout_data[key],
                         rollout_data["total_lengths"],
                         rollout_data["response_lengths"],
-                        strict=plan_full60_mok,
+                        strict=False,
                     )
                 )
             ]
     # An output store column holds segments, whose rows replay reads per micro batch.
     for key in ("rollout_routed_experts", "rollout_indexer_topk"):
         if key in rollout_data and not is_segments_column(rollout_data[key]):
-            # Ray can expose immutable NumPy buffers. A torch alias would look writable;
-            # keep the leased column intact and copy only the owned rows/streams in replay.
-            if (
-                plan_full60_mok
-                and key == "rollout_routed_experts"
-                and any(not r.flags.writeable for r in rollout_data[key])
-            ):
-                continue
             rollout_data[key] = [torch.from_numpy(r) for r in rollout_data[key]]
     return rollout_data
 
@@ -344,7 +196,6 @@ def _prepare_loss_masks(
     max_seqlen: int,
     pad: int,
     allgather_cp: bool,
-    thd_padded_lengths: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Expand response masks to input-token alignment, then pack/slice them like ``tokens``.
 
@@ -363,8 +214,7 @@ def _prepare_loss_masks(
         prompt_length = total_length - response_length
         loss_mask = F.pad(loss_mask, (prompt_length, 0), value=0)
         if not allgather_cp:
-            slot = thd_padded_lengths[len(aligned_masks)] if thd_padded_lengths is not None else None
-            loss_mask = slice_with_cp(loss_mask, 0, qkv_format, max_seqlen, thd_padded_length=slot)
+            loss_mask = slice_with_cp(loss_mask, 0, qkv_format, max_seqlen)
         aligned_masks.append(loss_mask)
 
     if qkv_format == "bshd":
@@ -390,8 +240,6 @@ def get_batch(
     qkv_format: str = "thd",
     get_position_ids: bool = False,
     allgather_cp: bool = False,
-    *,
-    thd_padded_lengths: Sequence[int] | None = None,
 ) -> dict[str, torch.Tensor | list[torch.Tensor] | None]:
     """
     Generate a CP-ready micro-batch with packed sequence parameters.
@@ -406,7 +254,6 @@ def get_batch(
         data_iterator: Iterator providing micro-batch data.
         keys: List of keys to fetch from the iterator.
         pad_multiplier: Multiplier for padding size calculation (default: 128).
-        thd_padded_lengths: Explicit per-sample slots for this zigzag microbatch, in iterator order.
 
     Returns a dict including:
     - "tokens": torch.LongTensor of shape [1, T_padded] on the current CUDA device
@@ -424,14 +271,10 @@ def get_batch(
     # fetch it here so callers don't have to know. None for non-multi-LoRA runs.
     if "adapter_slots" not in keys:
         keys = [*keys, "adapter_slots"]
-    if "thd_padded_lengths" in data_iterator.rollout_data:
-        if thd_padded_lengths is not None:
-            raise ValueError("Cannot override the EP schedule's THD slots")
-        if "thd_padded_lengths" not in keys:
-            keys = [*keys, "thd_padded_lengths"]
+    local_rows = data_iterator.next_thd_local_rows()
+    if local_rows is not None and (qkv_format != "thd" or allgather_cp):
+        raise ValueError("A THD row budget needs the per-sample zigzag THD layout")
     batch = data_iterator.get_next(keys)
-    if "thd_padded_lengths" in data_iterator.rollout_data:
-        thd_padded_lengths = batch["thd_padded_lengths"]
 
     if "dynamic_global_batch_size" in data_iterator.rollout_data:
         batch["dynamic_global_batch_size"] = data_iterator.rollout_data["dynamic_global_batch_size"]
@@ -454,17 +297,6 @@ def get_batch(
     batch["unconcat_tokens"] = tokens
 
     cp_size = parallel_state.cp.size
-    if thd_padded_lengths is not None:
-        if qkv_format != "thd" or allgather_cp or cp_size <= 1 or len(thd_padded_lengths) != len(tokens):
-            raise ValueError("Expected one THD padded length per zigzag CP sample")
-        validate_thd_pack_alignment(thd_padded_lengths, cp_size=cp_size, pad_size=pad_size)
-        batch["thd_padded_lengths"] = tuple(thd_padded_lengths)
-
-    def _slice_thd_rows(rows: Sequence[torch.Tensor], fill: int) -> list[torch.Tensor]:
-        return [
-            slice_with_cp(t, fill, thd_padded_length=thd_padded_lengths[i] if thd_padded_lengths is not None else None)
-            for i, t in enumerate(rows)
-        ]
 
     if qkv_format == "bshd":
         max_seqlen = batch["max_seq_lens"][0]
@@ -509,7 +341,7 @@ def get_batch(
             cu_seqlens = torch.tensor(cu_seqlens_list, dtype=torch.int, device=current_platform.current_device())
             tokens = tokens.chunk(cp_size, dim=0)[cp_rank]
         else:
-            tokens = _slice_thd_rows(tokens, pad_token_id)
+            tokens = [slice_with_cp(t, pad_token_id, qkv_format) for t in tokens]
             sample_token_lengths = [t.size(0) for t in tokens]
 
             cu_seqlens = [0]
@@ -520,6 +352,14 @@ def get_batch(
 
             # Always pad to reduce memory fragmentation and maybe make the computation faster
             pad = padded_token_count(tokens.size(0), pad_size) - tokens.size(0)
+            if local_rows is not None:
+                # get_data_iterator agreed this micro batch's rows across DP; the tail pad document takes the rest.
+                if local_rows < tokens.size(0) + pad:
+                    raise ValueError(f"THD row budget {local_rows} is below the packed rows {tokens.size(0) + pad}")
+                pad = local_rows - tokens.size(0)
+                batch["padding_mask"] = _thd_padding_mask(
+                    [t.size(0) for t in batch["unconcat_tokens"]], cp_rank, cp_size, local_rows
+                )
             if pad != 0:
                 tokens = F.pad(tokens, (0, pad), value=pad_token_id)
                 cu_seqlens.append(cu_seqlens[-1] + pad)
@@ -556,28 +396,13 @@ def get_batch(
 
     batch["tokens"] = tokens
 
-    if thd_padded_lengths is not None:
-        # Router accounting includes prompts, observations and the last natural token
-        # even when they have no loss or replay row. Allocate only this rank's mask.
-        layout = CPLayout.build(qkv_format="thd", allgather_cp=False, cp_rank=parallel_state.cp.rank, cp_size=cp_size)
-        lengths = [t.size(0) for t in batch["unconcat_tokens"]]
-        ranges = layout.local_ranges(lengths, thd_padded_lengths=thd_padded_lengths)
-        padding_mask = torch.ones_like(tokens, dtype=torch.bool)
-        offset = 0
-        for length, chunks in zip(lengths, ranges, strict=True):
-            for start, end in chunks:
-                if start < length:
-                    padding_mask[:, offset : offset + min(length, end) - start] = False
-                offset += end - start
-        batch["padding_mask"] = padding_mask
-
     def _compute_transform_like_token_ids(ids_list: list):
         assert not allgather_cp, "allgather CP is not supported for FSDP"
         if qkv_format == "bshd":
             ids = [slice_with_cp(p, 0, qkv_format, max_seqlen) for p in ids_list]
             ids = torch.stack(ids)
         elif qkv_format == "thd":
-            ids = _slice_thd_rows(ids_list, 0)
+            ids = [slice_with_cp(p, 0, qkv_format) for p in ids_list]
             ids = torch.cat(ids)
             if pad != 0:
                 ids = F.pad(ids, (0, pad), value=0)
@@ -611,7 +436,6 @@ def get_batch(
         max_seqlen=max_seqlen,
         pad=pad,
         allgather_cp=allgather_cp,
-        thd_padded_lengths=thd_padded_lengths,
     )
     assert (
         input_loss_masks.shape == tokens.shape
@@ -672,6 +496,41 @@ def _pack_natural_position_ids(sample_positions: list[torch.Tensor], cu_seqlens_
     return positions.T.unsqueeze(1)
 
 
+@dataclass(frozen=True)
+class ThdRowBudget:
+    """Per-rank THD rows a kernel needs identical across its group, e.g. a MoK expert-parallel workspace.
+
+    Every micro batch is padded with a tail pad document to `max(minimum, multiple * k)` rows, the largest
+    of any DP rank at that micro-batch index, and the schedule is split further until it fits `capacity`.
+    """
+
+    multiple: int
+    minimum: int
+    capacity: int | None = None
+
+    def rows(self, packed_rows: int) -> int:
+        return max(self.minimum, -(-packed_rows // self.multiple) * self.multiple)
+
+
+def thd_packed_rows(lengths: Sequence[int], cp_size: int, pad_size: int) -> int:
+    """The local rows `get_batch` packs these samples into under zigzag THD CP, before any row budget."""
+    rows = sum(n if cp_size == 1 else 2 * -(-n // (2 * cp_size)) for n in lengths)
+    return padded_token_count(rows, pad_size)
+
+
+def _thd_padding_mask(lengths: Sequence[int], cp_rank: int, cp_size: int, num_rows: int) -> torch.Tensor:
+    """`[1, num_rows]`, True on this rank's zigzag and tail padding rows, which kernels must not count."""
+    layout = CPLayout.build(qkv_format="thd", allgather_cp=False, cp_rank=cp_rank, cp_size=cp_size)
+    mask = torch.ones(1, num_rows, dtype=torch.bool, device=current_platform.current_device())
+    offset = 0
+    for length, ranges in zip(lengths, layout.local_ranges(lengths), strict=True):
+        for start, end in ranges:
+            if start < length:
+                mask[:, offset : offset + min(length, end) - start] = False
+            offset += end - start
+    return mask
+
+
 class DataIterator:
     """Micro-batch iterator over rollout dicts.
 
@@ -698,6 +557,15 @@ class DataIterator:
         self.micro_batch_indices = micro_batch_indices
         assert micro_batch_size is None or micro_batch_indices is None
         self.offset = 0
+        # Per micro batch, the local THD rows a ThdRowBudget agreed on; None pads to the usual multiple.
+        self.thd_local_rows: list[int] | None = None
+
+    def next_thd_local_rows(self) -> int | None:
+        """The agreed local THD rows of the micro batch `get_next` returns next, if any."""
+        if self.thd_local_rows is None:
+            return None
+        index = self.offset if self.micro_batch_indices is not None else self.offset // self.micro_batch_size
+        return self.thd_local_rows[index]
 
     def get_next(self, keys: Sequence[str]) -> dict[str, list[object] | None]:
         """Return the next micro-batch for the requested keys.
@@ -759,6 +627,7 @@ def get_data_iterator(
     rollout_data: RolloutBatch,
     *,
     max_samples_per_microbatch: int | None = None,
+    thd_row_budget: ThdRowBudget | None = None,
 ) -> tuple[list[DataIterator], list[int]]:
     """
     Create iterators and a micro-batch schedule for a rollout step.
@@ -773,6 +642,9 @@ def get_data_iterator(
     Returns `(data_iterators, num_microbatches)` where:
     - `data_iterators`: list of `DataIterator`, one per VPP stage (size 1 if VPP disabled)
     - `num_microbatches`: list[int], one per local step in the rollout (length = steps)
+
+    With `thd_row_budget`, every micro batch gets the DP-wide maximum of its budgeted local THD rows, and
+    a dynamic schedule takes more micro batches in a step until no rank exceeds the budget's capacity.
     """
     # Token-space tokens arrive expanded, and their train inputs may still be rebuilding.
     if not args.multimodal_token_space_processing:
@@ -786,6 +658,8 @@ def get_data_iterator(
         data_iterator = [
             DataIterator(rollout_data, micro_batch_indices=micro_batch_indices) for _ in range(parallel_state.vpp_size)
         ]
+        if thd_row_budget is not None:
+            _set_thd_local_rows(args, data_iterator, micro_batch_indices, thd_row_budget, fixed_schedule=True)
         return data_iterator, rollout_data["num_microbatches"]
 
     dp_size = parallel_state.effective_dp.size
@@ -826,6 +700,9 @@ def get_data_iterator(
             )
         num_microbatches = [num_local_gbs // args.backend.micro_batch_size for _ in range(num_steps_per_rollout)]
         data_iterator = _generate_data_iterator(rollout_data, args.backend.micro_batch_size)
+        if thd_row_budget is not None:
+            schedule = data_iterator[0].microbatch_indices(num_local_samples // args.backend.micro_batch_size)
+            _set_thd_local_rows(args, data_iterator, schedule, thd_row_budget, fixed_schedule=True)
     else:
         assert args.max_tokens_per_gpu is not None
         # calculate the number of mirobatches for each step
@@ -860,31 +737,93 @@ def get_data_iterator(
 
         num_microbatches = num_microbatches.tolist()
 
-        # balance the each micro batch
-        samples = rollout_data["total_lengths"]
-        # balance the number of mirobatches across steps
-        micro_batch_indices = []
-        for i, num_mbs in enumerate(num_microbatches):
-            start, end = i * num_local_gbs, (i + 1) * num_local_gbs
-            samples = rollout_data["total_lengths"][start:end]
-            partitions = get_seqlen_balanced_partitions(samples, num_mbs, equal_size=False)
-            for j in range(num_mbs):
-                for k in range(len(partitions[j])):
-                    partitions[j][k] += start
-                # Multi-LoRA: microbatches must be contiguous-by-slot for the
-                # grouped GEMM's per-adapter token-count math.
-                if "adapter_slots" in rollout_data:
-                    partitions[j].sort(key=lambda index: rollout_data["adapter_slots"][index])
-            micro_batch_indices.extend(partitions)
+        def balanced_schedule(num_microbatches):
+            # balance the number of mirobatches across steps
+            micro_batch_indices = []
+            for i, num_mbs in enumerate(num_microbatches):
+                start, end = i * num_local_gbs, (i + 1) * num_local_gbs
+                samples = rollout_data["total_lengths"][start:end]
+                partitions = get_seqlen_balanced_partitions(samples, num_mbs, equal_size=False)
+                for j in range(num_mbs):
+                    for k in range(len(partitions[j])):
+                        partitions[j][k] += start
+                    # Multi-LoRA: microbatches must be contiguous-by-slot for the
+                    # grouped GEMM's per-adapter token-count math.
+                    if "adapter_slots" in rollout_data:
+                        partitions[j].sort(key=lambda index: rollout_data["adapter_slots"][index])
+                micro_batch_indices.extend(partitions)
+            assert len(set(sum(micro_batch_indices, []))) == num_local_samples
+            return micro_batch_indices
 
-        assert len(set(sum(micro_batch_indices, []))) == num_local_samples
-
+        micro_batch_indices = balanced_schedule(num_microbatches)
         data_iterator = _generate_data_iterator(rollout_data, None, micro_batch_indices)
+        # Like PaddleRL's megakernel re-split: a budget counts padded rows, which the token cap does not,
+        # so take more micro batches in each step whose largest one, on any DP rank, exceeds the capacity.
+        while thd_row_budget is not None:
+            rows = _set_thd_local_rows(args, data_iterator, micro_batch_indices, thd_row_budget)
+            if thd_row_budget.capacity is None:
+                break
+            step_starts = [sum(num_microbatches[:i]) for i in range(len(num_microbatches) + 1)]
+            over = [
+                max(rows[a:b]) > thd_row_budget.capacity for a, b in zip(step_starts, step_starts[1:], strict=False)
+            ]
+            if not any(over):
+                break
+            step = microbatch_group_size_per_vp_stage if vpp_size > 1 else 1
+            if any(o and n + step > num_local_gbs for o, n in zip(over, num_microbatches, strict=True)):
+                raise ValueError(
+                    f"A micro batch needs more than the THD row capacity {thd_row_budget.capacity} "
+                    "even with one more split; lower --max-tokens-per-gpu or the response length"
+                )
+            num_microbatches = [n + step if o else n for o, n in zip(over, num_microbatches, strict=True)]
+            logger.info(f"Re-split micro batches to fit THD row capacity: num_microbatches={num_microbatches}")
+            micro_batch_indices = balanced_schedule(num_microbatches)
+            data_iterator = _generate_data_iterator(rollout_data, None, micro_batch_indices)
 
     return (
         data_iterator,
         num_microbatches,
     )
+
+
+def _set_thd_local_rows(
+    args: Namespace,
+    data_iterator: list[DataIterator],
+    schedule: list[list[int]],
+    budget: ThdRowBudget,
+    *,
+    fixed_schedule: bool = False,
+) -> list[int]:
+    """Agree on each micro batch's budgeted local rows across DP and attach them to the iterators.
+
+    Every CP rank of a replica packs the same rows, so the DP maximum is uniform on any group within
+    DP x CP, such as the expert-parallel group, and on both sides of a pipeline send.
+    """
+    if args.qkv_format != "thd" or args.allgather_cp:
+        raise ValueError("A THD row budget needs --qkv-format thd without --allgather-cp")
+    parallel_state = get_parallel_state()
+    pad_size = parallel_state.tp.size * args.data_pad_size_multiplier
+    lengths = data_iterator[0].rollout_data["total_lengths"]
+    local = [
+        budget.rows(thd_packed_rows([lengths[i] for i in mb], parallel_state.cp.size, pad_size)) for mb in schedule
+    ]
+    dp_group = parallel_state.effective_dp.group
+    pg = GeneralPGUtil.create(dp_group)
+    device = current_platform.current_device()
+    count = torch.tensor([len(local)], dtype=torch.long, device=device)
+    pg.all_reduce(count, dp_group, op=dist.ReduceOp.MAX)
+    rows = torch.zeros(int(count.item()), dtype=torch.long, device=device)
+    rows[: len(local)] = torch.tensor(local, dtype=torch.long, device=device)
+    pg.all_reduce(rows, dp_group, op=dist.ReduceOp.MAX)
+    rows = rows[: len(local)].tolist()
+    if fixed_schedule and budget.capacity is not None and rows and max(rows) > budget.capacity:
+        raise ValueError(
+            f"A micro batch needs {max(rows)} local THD rows, above the capacity {budget.capacity}; "
+            "use --use-dynamic-batch-size so get_data_iterator can split it, or shorten the samples"
+        )
+    for iterator in data_iterator:
+        iterator.thd_local_rows = rows
+    return rows
 
 
 def _num_microbatches_within_cap(

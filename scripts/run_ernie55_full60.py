@@ -51,12 +51,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     # Looked up per instance: snapshot tests freeze create_run_id after this module is imported.
     run_id: str = field(default_factory=lambda: U.create_run_id())
     hf_checkpoint: str = "/root/paddlejob/hf_view_nomtp_local"
-    data: str = (
-        "/root/paddlejob/pfsl3-rl-public/liuting19/miles_ernie55_live_sync/data/dapo-math-17k-miles.jsonl"
-    )
-    raw_data: str = (
-        "/root/paddlejob/pfsl3-rl-public/paddlerl/data/dapo_math_17k_paddlerl_40k_messages.jsonl"
-    )
+    data: str = "/root/paddlejob/pfsl3-rl-public/liuting19/miles_ernie55_live_sync/data/dapo-math-17k-miles.jsonl"
+    raw_data: str = "/root/paddlejob/pfsl3-rl-public/paddlerl/data/dapo_math_17k_paddlerl_40k_messages.jsonl"
     num_rollout: int = 1000
     rollout_batch_size: int = 256
     n_samples_per_prompt: int = 8

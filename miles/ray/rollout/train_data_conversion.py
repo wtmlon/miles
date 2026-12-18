@@ -22,7 +22,7 @@ from miles.utils.output_store.plan import FIELDS, SamplingMaskSegments, StorePla
 from miles.utils.rollout_topk_logprobs import requests_support_logprobs
 from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
 from miles.utils.timer import Timer
-from miles.utils.types import Sample, is_binary_loss_mask
+from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
 
@@ -89,44 +89,6 @@ def convert_samples_to_train_data(
     if (f := custom_convert_samples_to_train_data_func) is not None:
         fn_args = compute_custom_function_config(args, args.custom_convert_samples_to_train_data_path)
         return f(fn_args, samples)
-
-    # Reject incomplete inline ERNIE batches before first-sample column selection
-    # or DP partitioning can hide a missing field from the other replicas.
-    if (
-        getattr(args, "ernie55_physical_routing_payload", False) and args.use_rollout_routing_replay
-    ):  # config-access-exempt: optional ERNIE routing fields vary by sample and CLI
-        for position, sample in enumerate(samples):
-            total = len(sample.tokens)
-            response = sample.response_length
-            if not 0 <= response < total:
-                raise ValueError(f"ERNIE55 needs a prompt before the response at position={position}")
-            # Do not let fractional masks change sibling totals before int32 serialization.
-            mask = sample.loss_mask
-            if mask is not None and not sample.remove_sample:
-                if not is_binary_loss_mask(mask, response):
-                    raise ValueError(f"ERNIE55 requires a binary response loss_mask at position={position}")
-                # Sum Python ints, not narrow NumPy scalars or low-precision tensor elements.
-                if isinstance(mask, torch.Tensor):
-                    sample.loss_mask = mask.int().tolist()
-                else:
-                    sample.loss_mask = list(map(int, mask))
-            routes = sample.rollout_routed_experts
-            if routes is None or len(routes) != total - 1:
-                rows = None if routes is None else len(routes)
-                raise ValueError(
-                    f"ERNIE55 invalid inline routing rows at position={position}: rows={rows} "
-                    f"expected={total - 1} (len(tokens) - 1) tokens={total} response={response}"
-                )
-            for key in ("rollout_log_probs", "teacher_log_probs", "opd_reverse_kl"):
-                rows = getattr(
-                    sample, key
-                )  # config-access-exempt: optional ERNIE routing fields vary by sample and CLI
-                if (rows is None) != (
-                    getattr(samples[0], key) is None
-                ) or (  # config-access-exempt: optional ERNIE routing fields vary by sample and CLI
-                    rows is not None and len(rows) != response
-                ):
-                    raise ValueError(f"ERNIE55 inconsistent {key} at position={position}")
 
     # Finalize masks before shaping: only tokens used by the training loss count.
     loss_masks = []

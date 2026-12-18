@@ -25,11 +25,11 @@ and accessible paths on every node. Provide a BF16-compatible no-MTP HF checkpoi
 and Megatron-Bridge distribution with ERNIE 5.5, zigzag CP, cuDNN DSA and HybridEP support.
 The recipe also needs the ERNIE CUDA head library, fused weight-gradient extension and MoK.
 
-The dependency patches in `examples/ernie55/patches/` target specific releases. Apply the SGLang
-1.0.0 patch from the directory containing `sglang/` to support streaming weight buckets.
-Apply the MoK workspace patch at the root of mixture-of-kittens `ee7bdaba` before building it.
-Skip a patch if the installed version already implements that behavior. Neither patch changes
-Megatron-LM or Bridge.
+Use a MoK build whose workspace supports `max_local_tokens`, such as
+`jingqiny-99/mixture-of-kittens@b4363794`. The SGLang patch in `examples/ernie55/patches/`
+targets SGLang 1.0.0. Apply it from the directory containing `sglang/` to support streaming
+weight buckets, or skip it if the installed version already implements that behavior. The
+patch does not change Megatron-LM or Bridge.
 
 Set the following environment on the workers before starting Ray and on the driver.
 Set `ERNIE55_CUDA_HEAD_LIBRARY` to the library path, make the SDK sources importable and
@@ -50,12 +50,15 @@ python -m examples.ernie55.full60_rl_args --checkpoint "$HF_CHECKPOINT" --data "
 ```
 
 The example overrides the model defaults with PP2, CP16, EP32 and MoK, using uniform full
-recomputation. It aligns each document's physical slot across EP peers while preserving the
-natural token lengths for routing, masking and loss. The 256K context is an upper bound.
+recomputation. Documents keep Miles' natural zigzag CP layout. Under MoK each micro batch
+gets a tail pad document that brings every EP peer to the same local row count (at least 512,
+a multiple of 256), and the padding rows are masked from routing. With
+`--use-dynamic-batch-size`, a step whose packed rows exceed MoK `max_local_tokens` is split
+into more micro batches. The 256K context is an upper bound.
 The Miles router forwards the physical routing request to SGLang. Colocated weight updates
 use Miles CUDA IPC and a fresh SGLang admin key for each run.
 
 The `gspo` path combines prompt-group advantages with a sequence-level likelihood ratio
-and dual-clipped PPO loss. Token-level TIS and rejection sampling use the same CP slot layout.
+and dual-clipped PPO loss. Token-level TIS and rejection sampling use the same CP layout.
 The DAPO scorer reads the decoded answer without chat markers. Training uses `score` and
 evaluation uses `acc`. Use `--help` for batch, response length and rollout count options.

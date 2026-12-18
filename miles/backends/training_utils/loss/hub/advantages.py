@@ -25,8 +25,6 @@ def compute_advantages(
     response_lengths: list[int],
     values: list[torch.Tensor] | None = None,
     max_seq_lens: list[int] | None = None,
-    *,
-    thd_padded_lengths: Sequence[int] | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Dispatch to the configured advantage estimator.
 
@@ -48,7 +46,7 @@ def compute_advantages(
         values: `None` or list length `B`; `values[i]` has shape `[C_i]`. PPO requires this input.
         max_seq_lens: `None` or list length `B`; `max_seq_lens[i] = P_i`. Required for BSHD with CP.
 
-    `C_i = R_i` when CP size is 1. With CP size greater than 1, `0 <= C_i <= R_i`; `C_i` can be zero and can differ across ranks. THD partitions the scheduled slot in `thd_padded_lengths` if present, otherwise `T_i`, while BSHD partitions the padded maximum sequence length, so the two formats do not guarantee the same `C_i`.
+    `C_i = R_i` when CP size is 1. With CP size greater than 1, `0 <= C_i <= R_i`; `C_i` can be zero and can differ across ranks. THD partitions a sequence of length `T_i`, while BSHD partitions the padded maximum sequence length, so the two formats do not guarantee the same `C_i`.
 
     Returns:
         `advantages`: List length `B`; `advantages[i]` has shape `[C_i]`.
@@ -77,7 +75,6 @@ def compute_advantages(
             max_seq_lens=max_seq_lens,
             loss_masks=loss_masks,
             gamma=args.gamma,
-            thd_padded_lengths=thd_padded_lengths,
             lambd=args.lambd,
         )
 
@@ -91,7 +88,6 @@ def compute_advantages(
             total_lengths=total_lengths,
             kl_coef=args.kl_coef,
             gamma=args.gamma,
-            thd_padded_lengths=thd_padded_lengths,
         )
         advantages = [r for r in returns]
 
@@ -119,7 +115,6 @@ def normalize_advantages(
     response_lengths: list[int],
     max_seq_lens: list[int] | None = None,
     *,
-    thd_padded_lengths: Sequence[int] | None = None,
     whiten_group: dist.ProcessGroup | Sequence[dist.ProcessGroup] | None = None,
 ) -> list[torch.Tensor]:
     """Whiten advantages across the DP x CP group using `loss_masks` for weighting.
@@ -148,7 +143,6 @@ def normalize_advantages(
         loss_masks,
         args.qkv_format,
         max_seq_lens,
-        thd_padded_lengths=thd_padded_lengths,
     )
     all_masks = torch.cat(local_masks)
     assert (

@@ -21,7 +21,6 @@ from miles.backends.megatron_utils.megatron_config import has_megatron_checkpoin
 from miles.backends.megatron_utils.megatron_to_hf import converter_model_name
 from miles.backends.megatron_utils.rematerialize_utils import build_main_cast_context
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator import get_hf_weight_iterator
-from miles.backends.training_utils.data.ernie55_mok import use_full60_mok_schedule
 from miles.backends.training_utils.data.rollout import (
     DataIterator,
     get_data_iterator,
@@ -107,7 +106,7 @@ from .model import (
 )
 from .named_weights import named_params_and_buffers
 from .optimizer_utils import is_chunked_optimizer_state_offload_enabled, reset_optimizer_state
-from .parallel import verify_megatron_parallel_state
+from .parallel import get_thd_row_budget, verify_megatron_parallel_state
 from .replay_utils import assign_routed_experts_streams
 
 logging.getLogger("megatron").setLevel(logging.WARNING)
@@ -133,7 +132,7 @@ def _setup_disk_offload_reclaim(disk_dir: str) -> None:
 
 
 class MegatronTrainRayActor(TrainRayActor):
-    _plan_full60_mok = False  # Rollout-only actors never build a model.
+    _thd_row_budget = None  # Rollout-only actors never build a model.
 
     @property
     def _trains_indexers(self) -> bool:
@@ -266,9 +265,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
 
         verify_megatron_parallel_state(self.model)
-        self._plan_full60_mok = parallel_state.cp.size > 1 and use_full60_mok_schedule(
-            get_model_config(self.model[0]), args, parallel_state
-        )
+        self._thd_row_budget = get_thd_row_budget(get_model_config(self.model[0]), args)
 
         self._asleep = False
         self._grad_buffer_paused = False
@@ -732,7 +729,6 @@ class MegatronTrainRayActor(TrainRayActor):
                     output_store=self.output_store,
                     witness_info=witness_info,
                     token_space_processor=self.token_space_processor,
-                    plan_full60_mok=self._plan_full60_mok,
                     train_parallel_config=get_parallel_state().train_parallel_config(
                         supports_precomputed_schedule=True
                     ),
@@ -762,7 +758,9 @@ class MegatronTrainRayActor(TrainRayActor):
     @with_logs
     def _train_critic(self, rollout_id: int, rollout_data: RolloutBatch) -> TrainStepOutput:
         # Create data iterator for log_probs and train.
-        data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
+        data_iterator, num_microbatches = get_data_iterator(
+            self.args, self.model, rollout_data, thd_row_budget=self._thd_row_budget
+        )
         rollout_data.update(
             forward_only(
                 get_values,
@@ -817,7 +815,9 @@ class MegatronTrainRayActor(TrainRayActor):
         attempt: int,
     ) -> TrainStepOutput:
         # Create data iterator for log_probs and train.
-        data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
+        data_iterator, num_microbatches = get_data_iterator(
+            self.args, self.model, rollout_data, thd_row_budget=self._thd_row_budget
+        )
         num_optimizer_steps = len(num_microbatches)
         skip_actor_forward_only = self.args.skip_actor_forward_only
         if skip_actor_forward_only:

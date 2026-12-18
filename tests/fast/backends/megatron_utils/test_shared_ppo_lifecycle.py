@@ -152,14 +152,12 @@ def test_train_keeps_model_resident(actor_module, monkeypatch):
 
 
 class TestTrainParallelConfigWiring:
-    @pytest.mark.parametrize("scheduled", [False, True])
     def test_megatron_train_reads_the_live_three_cell_topology(
-        self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, scheduled: bool
+        self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Training after a cell loss passes the current DP, CP and VPP layout to the loader, not a cached one."""
         worker = _worker(actor_module, "actor", asleep=False)
         worker.args.debug_rollout_only = True
-        worker._plan_full60_mok = scheduled
         trivial = GroupInfo(rank=0, size=1, group=None)
         state = ParallelState(
             intra_dp=trivial,
@@ -182,12 +180,10 @@ class TestTrainParallelConfigWiring:
             args: Namespace,
             rollout_data_ref: object,
             witness_info: object,
-            plan_full60_mok: bool,
             train_parallel_config: TrainParallelConfig,
             output_store: object,
             token_space_processor: object,
         ) -> tuple[dict[str, list], object]:
-            assert plan_full60_mok is scheduled
             received.append(train_parallel_config)
             return {"tokens": []}, nullcontext()
 
@@ -537,7 +533,7 @@ def _patch_actor_reuse_dependencies(actor_module, monkeypatch, *, num_microbatch
     monkeypatch.setattr(
         actor_module,
         "get_data_iterator",
-        lambda *_args: ([Namespace(micro_batch_indices=None, micro_batch_size=1)], num_microbatches),
+        lambda *_args, **_kwargs: ([Namespace(micro_batch_indices=None, micro_batch_size=1)], num_microbatches),
     )
     monkeypatch.setattr(actor_module, "compute_advantages_and_returns", Mock())
     monkeypatch.setattr(actor_module, "log_train_advantage_computation_event", Mock())
@@ -669,83 +665,6 @@ def test_skip_actor_forward_only_consumes_preloaded_rollout_replay_during_traini
     assert attach_replay_data.call_args.kwargs["blocks"] == [(0, 1)]
     replay.pop_backward.assert_called_once()
     assert queued_top_indices == []
-
-
-@pytest.mark.parametrize("failure", ["score", "backward", None])
-def test_replay_scope_ends_before_shard_release(actor_module, monkeypatch, failure):
-    from miles.utils import replay_base
-    from miles_plugins.models.ernie55.replay import make_ernie55_topk_selector
-
-    manager = RoutingReplayManager()
-    manager.enabled = True
-    replay = manager.create_replay(stream_idx=45)
-    selector = make_ernie55_topk_selector(manager)
-    worker = _actor_reuse_worker(actor_module, use_routing_replay=True, use_rollout_routing_replay=True)
-    worker.role = "actor"
-    worker._plan_full60_mok = True
-    worker.weights_backuper.backup_tags = {"ref", "teacher"}
-    worker._set_replay_stage = actor_module.MegatronTrainRayActor._set_replay_stage.__get__(worker)
-    _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=[2])
-    monkeypatch.setattr(actor_module, "all_replay_managers", [manager])
-    monkeypatch.setattr(actor_module, "routing_replay_manager", manager)
-    monkeypatch.setattr(replay_base.current_platform, "current_device", lambda: torch.device("cpu"))
-    monkeypatch.setattr(
-        actor_module, "get_parallel_state", lambda: SimpleNamespace(train_parallel_config=make_train_parallel_config)
-    )
-    released = []
-    scores = torch.arange(32.0).reshape(1, -1)
-
-    @contextmanager
-    def lease():
-        try:
-            yield
-        finally:
-            released.append((manager.stage, manager.get_current(), len(replay.top_indices_list), len(manager._fills)))
-
-    def fetch(**kwargs):
-        return {"num_rollouts": [2], "total_lengths": [514, 8191]}, lease()
-
-    def preload(m, **kwargs):
-        assert kwargs["blocks"] == [(45, 46)]
-        m.attach(lambda i: replay.top_indices_list.append((torch.arange(10) + i).view(1, 10)), 2)
-
-    def score(*args, store_prefix, **kwargs):
-        manager.set_current(replay)
-        if store_prefix:
-            assert manager.stage == "fallthrough"
-            assert selector(scores, 10)[0, 0] == 31
-        else:
-            assert manager.stage == "replay_forward"
-            for i in range(2):
-                assert selector(scores, 10)[0, 0] == i + 9
-                if failure == "score":
-                    raise RuntimeError("injected score failure")
-        return {}
-
-    def train(*args, **kwargs):
-        assert manager.stage == "replay_backward"
-        assert (replay.forward_index, replay.backward_index) == (0, 0)
-        for i in range(2):
-            assert selector(scores, 10)[0, 0] == i + 9
-            if failure == "backward":
-                raise RuntimeError("injected backward failure")
-        return TrainStepOutcome.DISCARDED_SHOULD_RETRY
-
-    monkeypatch.setattr(actor_module, "get_rollout_data", fetch)
-    monkeypatch.setattr(actor_module, "attach_replay_data", preload)
-    monkeypatch.setattr(actor_module, "train", train)
-    worker._compute_log_prob.side_effect = score
-    try:
-        if failure:
-            with pytest.raises(RuntimeError, match=f"injected {failure} failure"):
-                worker.train(7, object())
-            failure = None
-        worker.train(7, object(), attempt=1)
-        assert released and all(entry == ("fallthrough", None, 0, 0) for entry in released)
-    finally:
-        manager.clear_all()
-        if manager._worker is not None:
-            manager._worker.shutdown(wait=True)
 
 
 def test_skip_actor_forward_only_rejects_multiple_optimizer_steps(actor_module, monkeypatch):

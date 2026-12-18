@@ -413,8 +413,6 @@ def forward_only(
             with_entropy=args.use_rollout_entropy,
             max_seq_lens=batch.get("max_seq_lens", None),
         )
-        if "thd_padded_lengths" in batch:
-            callback_kwargs["thd_padded_lengths"] = batch["thd_padded_lengths"]
         if use_rollout_sampling_mask:
             callback_kwargs["rollout_sampling_mask"] = rollout_sampling_mask
         if lm_head is not None:

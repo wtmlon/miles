@@ -375,32 +375,3 @@ def test_mismatch_metrics_keep_actor_log_probs_as_training_source(process_group,
     monkeypatch.setattr(losses_module, "load_function", lambda _path: fake_tis_function)
 
     _run_policy_loss(args, batch, inputs, skip_actor_forward_only=skip_actor_forward_only)
-
-
-def test_custom_tis_receives_the_batch_slot_lengths(process_group, monkeypatch):
-    """A custom TIS gathers log-probs across CP; under Full-60 MoK those chunks follow the slot, so the
-    loss must hand it the batch's thd_padded_lengths (run 12 died gathering without them). Slots need
-    CP > 1, which this single-rank harness lacks: here the key must still arrive, carrying None."""
-    parallel_state = make_parallel_state()
-    parallel_state.tp = GroupInfo(rank=0, size=1, group=dist.group.WORLD)
-    args = make_args(
-        custom_tis_function_path=CustomFunctionConfig(path="tests.fake_tis"),
-        entropy_coef=0.0,
-        get_mismatch_metrics=True,
-        observe_training_entropy=False,
-        true_on_policy_mode=False,
-        use_rollout_logprobs=True,
-    )
-    inputs = make_inputs(seed=31, batch_size=1, prompt_lens=[3], response_lens=[2], vocab_size=8, args=args)
-    batch = make_batch(inputs, "policy_loss")
-    seen = []
-
-    def fake_tis_function(**kwargs):
-        seen.append(kwargs["thd_padded_lengths"])
-        return kwargs["pg_loss"], kwargs["loss_masks"], {}
-
-    monkeypatch.setattr(losses_module, "load_function", lambda _path: fake_tis_function)
-
-    _run_policy_loss(args, batch, inputs, skip_actor_forward_only=False)
-
-    assert seen == [None]

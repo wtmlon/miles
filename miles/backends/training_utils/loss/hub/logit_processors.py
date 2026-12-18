@@ -53,7 +53,6 @@ def _local_response_layout(
     total_lengths: list[int],
     response_lengths: list[int],
     max_seq_lens: list[int] | None,
-    thd_padded_lengths: Sequence[int] | None = None,
     include_response_indices: bool,
 ) -> tuple[torch.Tensor, Iterator[LocalResponseRows]]:
     """This rank's logits as ``[rows, V]``, and per sample the rows of them that score its response."""
@@ -66,7 +65,6 @@ def _local_response_layout(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
-        thd_padded_lengths=thd_padded_lengths,
         include_response_indices=include_response_indices,
     )
     return flat_logits, layout
@@ -80,7 +78,6 @@ def _iter_response_chunks(
     total_lengths: list[int],
     response_lengths: list[int],
     max_seq_lens: list[int] | None = None,
-    thd_padded_lengths: Sequence[int] | None = None,
     include_response_indices: bool,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor, Sequence[int]]]:
     """Yield response logits, tokens, and original response indices per sample.
@@ -114,7 +111,6 @@ def _iter_response_chunks(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
-        thd_padded_lengths=thd_padded_lengths,
         include_response_indices=include_response_indices,
     )
 
@@ -154,7 +150,6 @@ def get_responses(
     total_lengths: list[int],
     response_lengths: list[int],
     max_seq_lens: list[int] | None = None,
-    thd_padded_lengths: Sequence[int] | None = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Yield response-aligned `(logits_chunk, tokens_chunk)` pairs per sample."""
     for logits_chunk, tokens_chunk, _ in _iter_response_chunks(
@@ -164,7 +159,6 @@ def get_responses(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
-        thd_padded_lengths=thd_padded_lengths,
         include_response_indices=False,
     ):
         yield logits_chunk, tokens_chunk
@@ -181,7 +175,6 @@ def get_log_probs_and_entropy(
     entropy_requires_grad: bool = True,
     non_loss_data: bool = True,
     max_seq_lens: list[int] | None = None,
-    thd_padded_lengths: Sequence[int] | None = None,
     rollout_sampling_mask: Sequence[RolloutSamplingMask] | None = None,
     lm_head: LMHead | None = None,
 ) -> dict[str, list[torch.Tensor]]:
@@ -239,7 +232,6 @@ def get_log_probs_and_entropy(
             with_entropy=with_entropy,
             entropy_requires_grad=entropy_requires_grad,
             max_seq_lens=max_seq_lens,
-            thd_padded_lengths=thd_padded_lengths,
             lm_head=lm_head,
         )
     else:
@@ -252,7 +244,6 @@ def get_log_probs_and_entropy(
             with_entropy=with_entropy,
             entropy_requires_grad=entropy_requires_grad,
             max_seq_lens=max_seq_lens,
-            thd_padded_lengths=thd_padded_lengths,
             rollout_sampling_mask=rollout_sampling_mask,
         )
 
@@ -295,7 +286,6 @@ def get_rollout_topk_mismatch(
         total_lengths=batch["total_lengths"],
         response_lengths=batch["response_lengths"],
         max_seq_lens=batch.get("max_seq_lens"),
-        thd_padded_lengths=batch.get("thd_padded_lengths"),
         include_response_indices=True,
     )
     for i, (chunk, _, indices) in enumerate(chunks):
@@ -370,7 +360,6 @@ def _torch_log_probs_and_entropy(
     with_entropy: bool,
     entropy_requires_grad: bool,
     max_seq_lens: list[int] | None,
-    thd_padded_lengths: Sequence[int] | None = None,
     rollout_sampling_mask: Sequence[RolloutSamplingMask] | None,
 ) -> dict[str, list[torch.Tensor]]:
     """Each sample's response chunk through ``calculate_log_probs_and_entropy``."""
@@ -384,7 +373,6 @@ def _torch_log_probs_and_entropy(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
-        thd_padded_lengths=thd_padded_lengths,
         include_response_indices=rollout_sampling_mask is not None,
     )
     for sample_index, (logits_chunk, tokens_chunk, response_indices) in enumerate(response_chunks):
@@ -448,7 +436,6 @@ def _fused_log_probs_and_entropy(
     with_entropy: bool,
     entropy_requires_grad: bool,
     max_seq_lens: list[int] | None,
-    thd_padded_lengths: Sequence[int] | None = None,
     lm_head: LMHead | None,
 ) -> dict[str, list[torch.Tensor]]:
     """All samples' response rows through one ``fused_log_probs_and_entropy`` call. With ``lm_head``,
@@ -467,7 +454,6 @@ def _fused_log_probs_and_entropy(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
-        thd_padded_lengths=thd_padded_lengths,
         include_response_indices=False,
     )
     row_ranges, targets, lengths = [], [], []
@@ -524,7 +510,6 @@ def get_values(
     with_entropy: bool = False,
     non_loss_data: bool = True,
     max_seq_lens: list[int] | None = None,
-    thd_padded_lengths: Sequence[int] | None = None,
 ) -> dict[str, list[torch.Tensor]]:
     """Extract per-token value predictions over response tokens.
 
@@ -553,7 +538,6 @@ def get_values(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
-        thd_padded_lengths=thd_padded_lengths,
     ):
         assert logits_chunk.size(-1) == 1, f"{logits_chunk.shape}"
         # upcast (no-op for fp32) so value-head outputs stay fp32 even when logits arrive bf16

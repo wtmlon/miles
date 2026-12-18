@@ -221,7 +221,6 @@ class PackedSlices:
             batch["loss_masks"],
             self.args.qkv_format,
             batch.get("max_seq_lens"),
-            thd_padded_lengths=batch.get("thd_padded_lengths"),
         )
 
     @staticmethod
@@ -250,7 +249,6 @@ class PackedSlices:
             with_entropy=with_entropy,
             entropy_requires_grad=entropy_requires_grad,
             max_seq_lens=self.batch.get("max_seq_lens"),
-            thd_padded_lengths=self.batch.get("thd_padded_lengths"),
             rollout_sampling_mask=self._sampling_masks(),
             lm_head=self.batch.get("lm_head"),
         )
@@ -267,7 +265,6 @@ class PackedSlices:
             total_lengths=batch["total_lengths"],
             response_lengths=batch["response_lengths"],
             max_seq_lens=batch.get("max_seq_lens"),
-            thd_padded_lengths=batch.get("thd_padded_lengths"),
             include_response_indices=side is not None,
         )
         for i, (chunk, tokens, positions) in enumerate(chunks):
@@ -303,7 +300,6 @@ class PackedSlices:
             args.backend.calculate_per_token_loss,
             args.qkv_format,
             batch.get("max_seq_lens"),
-            thd_padded_lengths=batch.get("thd_padded_lengths"),
             denominators=batch.get("rollout_mask_sums"),
         )
 
@@ -316,7 +312,6 @@ class PackedSlices:
             response_lengths=batch["response_lengths"],
             qkv_format=args.qkv_format,
             max_seq_lens=batch.get("max_seq_lens"),
-            thd_padded_lengths=batch.get("thd_padded_lengths"),
             calculate_per_token_loss=args.backend.calculate_per_token_loss,
         )
 
@@ -329,7 +324,6 @@ class PackedSlices:
             response_lengths=self.batch["response_lengths"],
             with_entropy=with_entropy,
             max_seq_lens=self.batch.get("max_seq_lens"),
-            thd_padded_lengths=self.batch.get("thd_padded_lengths"),
             rollout_sampling_mask=get_rollout_sampling_masks(self.batch) if use_sampling_mask else None,
         )
 
@@ -340,7 +334,6 @@ class PackedSlices:
         """Per sample, the response position of each of this rank's rows."""
         args, batch = self.args, self.batch
         max_seq_lens = batch.get("max_seq_lens")
-        slots = batch.get("thd_padded_lengths")
         return [
             slice_log_prob_with_cp(
                 torch.arange(response),
@@ -348,7 +341,6 @@ class PackedSlices:
                 response,
                 args.qkv_format,
                 None if max_seq_lens is None else max_seq_lens[i],
-                thd_padded_length=None if slots is None else slots[i],
             )
             for i, (total, response) in enumerate(zip(batch["total_lengths"], batch["response_lengths"], strict=True))
         ]

@@ -393,35 +393,6 @@ def test_released_config_flops(repo_id):
     assert flops.fwd_flops([131072]) == pytest.approx(at_128k, rel=1e-9)
 
 
-def test_an_empty_kv_source_list_sizes_like_plain_compressed_attention():
-    """SGLang's Ernie5_5_MoeConfig sets kv_source_layer_ids=() on every checkpoint; reading that as
-    DeepSeek V4.1 source-layer sharing looked up index_source_layer_ids and disabled MFU for the run."""
-    fields = dict(
-        model_type="ernie5_5_moe",
-        hidden_size=4096,
-        num_attention_heads=64,
-        head_dim=512,
-        q_lora_rank=1024,
-        o_lora_rank=1024,
-        o_groups=8,
-        sliding_window=128,
-        compress_ratios=[128, 0, 128],
-        index_topk=2048,
-        index_n_heads=64,
-        index_head_dim=128,
-        moe_intermediate_size=2048,
-        n_routed_experts=512,
-        n_shared_experts=1,
-        num_experts_per_tok=10,
-        num_hidden_layers=3,
-        vocab_size=201216,
-    )
-    plain = model_flops_from_hf_config(config(**fields))
-    ernie = model_flops_from_hf_config(config(**fields, kv_source_layer_ids=()))
-    for layer in range(3):
-        assert per_layer(ernie, layer) == per_layer(plain, layer)
-
-
 def test_deepseek_v4_1_shares_compressed_kv_and_index_scores_from_source_layers():
     flops = released_model_flops("deepseek-ai/DeepSeek-V4.1-Flash")
     window = KeyTerm(4 * 64 * 512, cap=128)

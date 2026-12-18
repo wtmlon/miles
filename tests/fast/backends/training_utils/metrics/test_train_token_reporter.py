@@ -102,34 +102,3 @@ def test_rows_only_scored_are_not_reported_as_trained():
     rows = train_token_rows(rollout_data, rank=0, cp_rank=0, cp_size=1, qkv_format="thd")
 
     assert [r["sample_index"] for r in rows] == [4]
-
-
-def test_scheduled_positions_reassemble_natural_scores_without_padding():
-    totals, responses, slots = [4098, 9517], [3001, 4101], [131072, 16384]
-    scores = [np.arange(n, dtype=np.float32) + 0.5 for n in responses]
-    recovered = [np.full(n, np.nan) for n in responses]
-    for rank in range(16):
-        local = []
-        for total, n, slot, full in zip(totals, responses, slots, scores, strict=True):
-            chunks = (np.arange(n) + total - n - 1) // (slot // 32)
-            local.append(full[(chunks == rank) | (chunks == 31 - rank)])
-        data = dict(
-            total_lengths=totals,
-            response_lengths=responses,
-            thd_padded_lengths=slots,
-            sample_indices=[7, 9],
-            rewards=[0.0, 1.0],
-            loss_masks=[np.ones(n) for n in responses],
-            log_probs=local,
-            advantages=local,
-        )
-        rows = train_token_rows(data, rank=rank, cp_rank=rank, cp_size=16, qkv_format="thd")
-        for i, row in enumerate(rows):
-            positions = row["positions"]
-            assert row["total_length"] == totals[i]
-            assert np.isnan(recovered[i][positions]).all()
-            np.testing.assert_array_equal(row["log_probs"], local[i])
-            np.testing.assert_array_equal(row["advantages"], local[i])
-            recovered[i][positions] = row["log_probs"]
-    for actual, expected in zip(recovered, scores, strict=True):
-        np.testing.assert_array_equal(actual, expected)

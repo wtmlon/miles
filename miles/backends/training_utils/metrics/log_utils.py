@@ -147,7 +147,7 @@ def aggregate_forward_results(
         return rollout_data
 
     # A precomputed schedule can reorder even fixed-size single-document batches.
-    # Restore the shard order used by the response masks and padded slots.
+    # Restore the shard order used by the response masks.
     schedule = data_iterator.micro_batch_indices
     origin_indices = [i for batch in schedule for i in batch] if schedule is not None else None
     keys = forward_data_store[0].keys()
@@ -197,7 +197,6 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
         loss_masks = rollout_data["loss_masks"]
         total_lengths = rollout_data["total_lengths"]
         max_seq_lens = rollout_data.get("max_seq_lens", None)
-        slots = rollout_data.get("thd_padded_lengths")
         sum_of_sample_mean = None
         # per-rollout-mean count share: scored rollouts / dp (None = legacy local count)
         rollout_count_share = None
@@ -220,7 +219,6 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "rollout_sampling_mask_offsets",
                 "rollout_topk_lengths",
                 "max_seq_lens",
-                "thd_padded_lengths",
                 "dynamic_global_batch_size",
                 "witness_ids",
                 "weight_versions",
@@ -269,7 +267,6 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                                 loss_masks,
                                 qkv_format=args.qkv_format,
                                 max_seq_lens=max_seq_lens,
-                                thd_padded_lengths=slots,
                                 denominators=rollout_data.get("rollout_mask_sums"),
                             )
                         per_rank_sum = cp_size * sum_of_sample_mean(tensor)
@@ -400,7 +397,6 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                     correct_loss_masks,
                     qkv_format=args.qkv_format,
                     max_seq_lens=None if max_seq_lens is None else [max_seq_lens[i] for i in correct],
-                    thd_padded_lengths=None if slots is None else [slots[i] for i in correct],
                     denominators=None,
                 )
                 correct_entropy = sum_of_sample_mean(torch.cat(correct_entropy, dim=0))

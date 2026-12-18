@@ -87,8 +87,6 @@ def compute_advantages_and_returns(
     total_lengths: list[int] = rollout_data.get("total_lengths")
     max_seq_lens: list[int] | None = rollout_data.get("max_seq_lens", None)
 
-    slots = rollout_data.get("thd_padded_lengths")
-
     # under --use-rollout-logprobs every stage holds log-probs, so ask the parallel state, not the tensors
     if not get_parallel_state().is_pp_last_stage:
         return
@@ -106,7 +104,7 @@ def compute_advantages_and_returns(
 
     if log_probs is None and values is None:
         local_masks = get_local_response_loss_masks(
-            total_lengths, response_lengths, loss_masks, args.qkv_format, max_seq_lens, thd_padded_lengths=slots
+            total_lengths, response_lengths, loss_masks, args.qkv_format, max_seq_lens
         )
         kl = [torch.zeros_like(mask, dtype=torch.float32) for mask in local_masks]
     elif args.kl_coef == 0 or not log_probs:
@@ -133,7 +131,6 @@ def compute_advantages_and_returns(
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
         values=values,
-        thd_padded_lengths=slots,
     )
 
     # Apply on-policy distillation KL penalty to advantages (orthogonal to advantage estimator)
@@ -147,14 +144,7 @@ def compute_advantages_and_returns(
 
     if args.normalize_advantages:
         advantages = normalize_advantages(
-            args,
-            advantages,
-            loss_masks,
-            total_lengths,
-            response_lengths,
-            max_seq_lens,
-            thd_padded_lengths=slots,
-            whiten_group=whiten_group,
+            args, advantages, loss_masks, total_lengths, response_lengths, max_seq_lens, whiten_group=whiten_group
         )
 
     rollout_data["advantages"] = advantages
@@ -218,7 +208,6 @@ def loss_function(
             args.qkv_format,
             batch.get("max_seq_lens", None),
             denominators=batch.get("rollout_mask_sums", None),
-            thd_padded_lengths=batch.get("thd_padded_lengths"),
         )
     )
 
