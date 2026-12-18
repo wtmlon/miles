@@ -5,8 +5,17 @@ from megatron.core.transformer.transformer_layer import get_transformer_layer_of
 def assign_routed_experts_streams(replays, models) -> None:
     """Give each of this rank's routing replays its stream, the decoder layer it replays.
 
-    Megatron's routers register in layer order without their layer, and MTP routers do not register.
+    Standard Megatron routers register in layer order without their layer; hybrid
+    routers may supply the actual global stream. MTP routers do not register.
     """
+    # Architecture-specific routers can register using their actual global layer
+    # number. A generic Transformer split cannot recover hybrid stage offsets.
+    explicit = [replay.stream_idx for replay in replays]
+    if any(stream_idx is not None for stream_idx in explicit):
+        if None in explicit or len(set(explicit)) != len(explicit) or any(idx < 0 for idx in explicit):
+            raise ValueError(f"Invalid explicit routing replay streams: {explicit}")
+        return
+
     layer_ids = _moe_layer_ids(models)
     if len(replays) != len(layer_ids):
         raise ValueError(

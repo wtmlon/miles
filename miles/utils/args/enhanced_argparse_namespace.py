@@ -50,6 +50,14 @@ class EnhancedArgparseNamespace(argparse.Namespace):
     def __reduce__(self) -> tuple[Any, tuple[()], dict[str, Any]]:
         return type(self), (), vars(self).copy()
 
+    def __copy__(self) -> "EnhancedArgparseNamespace":
+        # Callers copy the namespace to take a throwaway snapshot they then rewrite (Megatron's
+        # project_checkpoint_policy does exactly that for the args it persists), so the copy is
+        # not the live configuration and carries no mutation guard.
+        clone = type(self)(**vars(self))
+        object.__setattr__(clone, "_force_all_mutable_depth", 1)
+        return clone
+
     @classmethod
     def __get_pydantic_core_schema__(cls, source: Any, handler: Any) -> core_schema.CoreSchema:
         return core_schema.no_info_plain_validator_function(

@@ -118,6 +118,15 @@ def register_hf_config_aliases() -> None:
     except ImportError:
         pass
 
+    try:
+        from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
+    except ImportError:
+        pass
+    else:
+        # sglang resolves ERNIE 5.5 with its own config class; registering it lets
+        # AutoConfig/AutoTokenizer read such a checkpoint in every process that loads one.
+        AutoConfig.register(Ernie5_5_MoeConfig.model_type, Ernie5_5_MoeConfig, exist_ok=True)
+
 
 def load_hf_config(
     checkpoint_path: str,
@@ -134,7 +143,15 @@ def load_hf_config(
         after loading. Lets callers patch fields without mutating the checkpoint.
     """
     register_hf_config_aliases()
-    config = AutoConfig.from_pretrained(checkpoint_path, trust_remote_code=trust_remote_code, **autoconfig_kwargs)
+    try:
+        config = AutoConfig.from_pretrained(checkpoint_path, trust_remote_code=trust_remote_code, **autoconfig_kwargs)
+    except (KeyError, ValueError):
+        # A Bridge-only architecture registers its HF config class from megatron.bridge, not transformers.
+        try:
+            import megatron.bridge.models  # noqa: F401  (registers model-specific AutoConfig classes)
+        except ImportError:
+            raise
+        config = AutoConfig.from_pretrained(checkpoint_path, trust_remote_code=trust_remote_code, **autoconfig_kwargs)
     # MiniMax-M3's remote config class keeps the nested text config as a plain dict
     if isinstance(getattr(config, "text_config", None), dict):  # config-access-exempt: optional key
         config.text_config = PretrainedConfig.from_dict(config.text_config)

@@ -533,7 +533,7 @@ def _patch_actor_reuse_dependencies(actor_module, monkeypatch, *, num_microbatch
     monkeypatch.setattr(
         actor_module,
         "get_data_iterator",
-        lambda *_args: ([Namespace(micro_batch_indices=None, micro_batch_size=1)], num_microbatches),
+        lambda *_args, **_kwargs: ([Namespace(micro_batch_indices=None, micro_batch_size=1)], num_microbatches),
     )
     monkeypatch.setattr(actor_module, "compute_advantages_and_returns", Mock())
     monkeypatch.setattr(actor_module, "log_train_advantage_computation_event", Mock())

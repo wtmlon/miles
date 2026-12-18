@@ -22,6 +22,8 @@ from ..misc_utils import strip_param_name_prefix
 
 logger = logging.getLogger(__name__)
 
+_LIVE_SIBLING_PARAM_KEYS = ("hyper_connection.alpha", "hc_head", "v_b_proj")
+
 
 class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
     lora_export_gathers_pp = True
@@ -40,14 +42,15 @@ class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
 
     def _iter_hf_param_units(self, weights, *, materialize):
         renamed_megatron_local_weights = {strip_param_name_prefix(k): v for k, v in weights.items()}
-        # Bridge mappings for the hyper-connection alphas and the hc head read
-        # sibling parameters through the live module, which colocate sleep() has
-        # paused. Point those (tiny) params at resident copies for the export.
+        # Bridge mappings for the hyper-connection alphas, the hc head and ERNIE 5.5's
+        # joined kv_b_proj read sibling parameters through the live module, which
+        # colocate sleep() has paused. Point those (small) params at resident copies
+        # for the export.
         swapped_params = []
         for vp_stage, model_chunk in enumerate(self.model):
             for param_name, param in model_chunk.named_parameters():
                 stripped = strip_param_name_prefix(param_name)
-                if "hyper_connection.alpha" not in stripped and "hc_head" not in stripped:
+                if not any(key in stripped for key in _LIVE_SIBLING_PARAM_KEYS):
                     continue
                 source = renamed_megatron_local_weights.get(f"vp_stages.{vp_stage}.{stripped}")
                 if source is None:

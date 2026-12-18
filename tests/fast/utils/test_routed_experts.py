@@ -3,14 +3,12 @@ from types import SimpleNamespace
 import numpy as np
 import pybase64
 import pytest
-from sglang.srt.state_capturer import routed_experts_codec
-from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
 
 from miles.rollout.generate_utils.generate_endpoint_utils import _merge_routed_experts
 from miles.utils.routed_experts import ROUTED_EXPERTS_DTYPES, decode_routed_experts, num_forwarded_rows
 from miles.utils.types import Sample
 
-_ENCODER = RoutedExpertsEncoder()
+_CODEC_MODULE = "sglang.srt.state_capturer.routed_experts_codec"
 
 
 def _routing(num_tokens, num_layers=3, topk=4, num_experts=128, dtype=np.uint8, seed=0):
@@ -20,7 +18,8 @@ def _routing(num_tokens, num_layers=3, topk=4, num_experts=128, dtype=np.uint8, 
 
 
 def _payload(rows):
-    return _ENCODER.encode(rows)
+    codec = pytest.importorskip(_CODEC_MODULE)
+    return codec.RoutedExpertsEncoder().encode(rows)
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.int32])
@@ -61,7 +60,8 @@ def test_decode_rejects_wrong_layer_count():
 
 
 def test_dtypes_match_the_sglang_codec():
-    assert ROUTED_EXPERTS_DTYPES == routed_experts_codec.ROUTED_EXPERTS_DTYPES
+    codec = pytest.importorskip(_CODEC_MODULE)
+    assert ROUTED_EXPERTS_DTYPES == codec.ROUTED_EXPERTS_DTYPES
 
 
 def test_decode_empty_payload():
@@ -74,18 +74,18 @@ def test_decode_rejects_all_zero_payload():
 
 
 def test_additional_r3_appends_only_new_rows():
-    rows = _routing(10)
+    rows = _routing(10, dtype=np.int32)
     sample = Sample(tokens=list(range(7)), rollout_routed_experts=rows[:6])
     payload = {"input_ids": list(range(8)), "return_routed_experts": True, "routed_experts_start_len": 6}
 
     sample.tokens = list(range(11))  # input (8) + 3 generated tokens -> 10 rows
-    meta_info = {"routed_experts": _payload(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
+    meta_info = {"routed_experts": _int32_payload(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
     merged = _merge_routed_experts(SimpleNamespace(num_layers=3), sample, payload, {"meta_info": meta_info})
     np.testing.assert_array_equal(merged, rows)
 
 
 def test_additional_r3_replaces_the_padded_rows_of_a_tool_observation():
-    rows = _routing(10)
+    rows = _routing(10, dtype=np.int32)
     # rows 6-7 pad a tool observation no forward ran (signed, as append_observation_tokens leaves them)
     padded = np.concatenate((rows[:6], np.full((2, *rows.shape[1:]), -1))).astype(np.int16)
     assert num_forwarded_rows(padded) == 6
@@ -93,7 +93,7 @@ def test_additional_r3_replaces_the_padded_rows_of_a_tool_observation():
     payload = {"input_ids": list(range(8)), "return_routed_experts": True, "routed_experts_start_len": 6}
 
     sample.tokens = list(range(11))  # input (8) + 3 generated tokens -> 10 rows
-    meta_info = {"routed_experts": _payload(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
+    meta_info = {"routed_experts": _int32_payload(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
     merged = _merge_routed_experts(SimpleNamespace(num_layers=3), sample, payload, {"meta_info": meta_info})
     np.testing.assert_array_equal(merged, rows)
     assert merged.dtype == rows.dtype  # the padding's signed dtype does not outlive the padding

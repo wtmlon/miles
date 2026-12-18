@@ -38,7 +38,7 @@ from miles.utils.processing_utils import (
     load_processor,
     load_tokenizer,
 )
-from miles.utils.routed_experts import decode_routed_experts
+from miles.utils.routed_experts import decode_rollout_routed_experts
 from miles.utils.types import Sample
 
 from .generate_utils.generate_endpoint_utils import (
@@ -313,10 +313,10 @@ async def generate(
     sample.rollout_log_probs += new_response_log_probs
 
     if "routed_experts" in output["meta_info"]:
-        sample.rollout_routed_experts = decode_routed_experts(
+        sample.rollout_routed_experts = decode_rollout_routed_experts(
+            args,
             output["meta_info"]["routed_experts"],
-            num_tokens=int(output["meta_info"]["prompt_tokens"]) + len(new_response_tokens) - 1,
-            num_layers=args.num_layers,
+            int(output["meta_info"]["prompt_tokens"]) + len(new_response_tokens) - 1,
             allow_extra_tail_row=True,
         )
     if "indexer_topk" in output["meta_info"]:

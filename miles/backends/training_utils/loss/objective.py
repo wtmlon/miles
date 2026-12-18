@@ -48,7 +48,7 @@ def compute_advantages_and_returns(
     args: Namespace,
     rollout_data: RolloutBatch,
     *,
-    whiten_group: dist.ProcessGroup | None = None,
+    whiten_group: dist.ProcessGroup | list[dist.ProcessGroup] | None = None,
 ) -> None:
     """Compute advantages and returns in-place based on `args.advantage_estimator`.
 
@@ -58,7 +58,7 @@ def compute_advantages_and_returns(
     and "reinforce_plus_plus_baseline". On-policy distillation (OPD) is applied
     orthogonally on top of any estimator via `args.use_opd`. When
     `args.normalize_advantages` is True, advantages are whitened across the
-    data-parallel group using masked statistics.
+    data-parallel x context-parallel group using masked statistics.
 
     Early returns on intermediate pipeline stages; the last stage also
     returns early when neither `log_probs` nor `values` is present, unless
@@ -72,9 +72,9 @@ def compute_advantages_and_returns(
             "rewards", "values", "response_lengths", "loss_masks",
             "total_lengths"). Modified in-place to add "advantages" and
             "returns" keys, each mapping to lists of tensors per sample.
-        whiten_group: The data-parallel group `normalize_advantages` reduces
-            over; None is the effective DP group. A trainer that keeps the
-            per-sample tensors on the host passes its gloo group.
+        whiten_group: The group, or inner-to-outer groups, `normalize_advantages`
+            reduces over; None is the effective DP x CP groups. A trainer that
+            keeps the per-sample tensors on the host passes the gloo groups.
     """
     allow_missing_log_probs = args.skip_actor_forward_only and not args.use_rollout_logprobs
     log_probs_key = "rollout_log_probs" if args.use_rollout_logprobs else "log_probs"

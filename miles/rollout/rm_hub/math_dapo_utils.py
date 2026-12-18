@@ -182,6 +182,11 @@ def normalize_final_answer(final_answer: str) -> str:
     return final_answer.strip()
 
 
+# With rollout_skip_special_tokens=False the rollout text keeps its chat markers, so an end-of-turn
+# token can sit on the Answer: line and be captured with the answer itself.
+_TRAILING_SPECIAL_TOKEN_RE = re.compile(r"(?:\s*(?:<\|[^|]*\|>|<\uff5c[^\uff5c]*\uff5c>))+\s*$")
+
+
 def is_correct_minerva(
     solution_str: str, gt: str, gt_need_extract: bool = False, answer_pattern: str = r"(?i)Answer\s*:\s*([^\n]+)"
 ) -> tuple[bool, str]:
@@ -199,6 +204,7 @@ def is_correct_minerva(
     # Extract answer from solution
     match = re.findall(answer_pattern, solution_str)
     extracted_answer = match[-1] if match else "[INVALID]"
+    extracted_answer = _TRAILING_SPECIAL_TOKEN_RE.sub("", extracted_answer)
     pred = normalize_final_answer(extracted_answer)
 
     # Process ground truth

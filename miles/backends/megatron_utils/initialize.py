@@ -1,4 +1,5 @@
 import dataclasses
+import inspect
 import logging
 import os
 import random
@@ -13,12 +14,22 @@ from megatron.core.num_microbatches_calculator import init_num_microbatches_calc
 from megatron.core.tensor_parallel.random import _get_all_rng_states, _set_all_rng_states
 from megatron.training.global_vars import _build_tokenizer, set_args
 
+try:  # Megatron-LM with the config-container lifecycle
+    from megatron.training.argument_utils import pretrain_cfg_container_from_args
+    from megatron.training.global_vars import get_run_config, is_run_config_initialized, set_run_config
+except ImportError:  # older Megatron-LM keeps everything in args
+    pretrain_cfg_container_from_args = is_run_config_initialized = set_run_config = get_run_config = None
+
+# The config-container lifecycle passes the run config to _build_tokenizer as well.
+_BUILD_TOKENIZER_TAKES_RUN_CONFIG = len(inspect.signature(_build_tokenizer).parameters) > 1
+
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace
 from miles.backends.training_utils.parallel import get_parallel_state, set_parallel_state
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.hf_utils.config import register_hf_config_aliases
 
+from .flash_mla_compat import register_flash_mla_indexer_topk_shim
 from .ft.indep_dp import create_indep_dp_group
 from .parallel import create_megatron_parallel_state
 
@@ -106,6 +117,10 @@ def init(
         indep_dp_info = IndepDPInfo.create_trivial()
 
     set_args(args.backend)
+    if set_run_config is not None and not is_run_config_initialized():
+        # Megatron's get_model() reads the run config instead of deriving one from args,
+        # and Miles never runs Megatron's pretrain entry point that would set it.
+        set_run_config(pretrain_cfg_container_from_args(args.backend))
     if args.backend.enable_experimental:
         logger.info("Enable megatron experimental")
         set_experimental_flag(True)
@@ -129,8 +144,12 @@ def init(
     # Random seeds for reproducibility.
     set_random_seed_from_args(args)
     register_hf_config_aliases()
+    register_flash_mla_indexer_topk_shim()
     with args.backend.mutable():
-        _build_tokenizer(args.backend)
+        if _BUILD_TOKENIZER_TAKES_RUN_CONFIG:
+            _build_tokenizer(get_run_config(), args.backend)
+        else:
+            _build_tokenizer(args.backend)
     # We won't use this. initialize to pass some validation in megatron.
     init_num_microbatches_calculator(
         args.backend.rank,

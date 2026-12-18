@@ -31,7 +31,7 @@ from miles.utils.output_store.plan import (
     store_ref_from_dict,
 )
 from miles.utils.processing_utils import encode_image_for_rollout_engine, extract_multimodal_train_inputs
-from miles.utils.routed_experts import decode_routed_experts, num_forwarded_rows
+from miles.utils.routed_experts import decode_rollout_routed_experts, num_forwarded_rows
 from miles.utils.types import Sample
 
 
@@ -172,6 +172,10 @@ def compute_request_payload(
     if not evaluation:
         configure_rollout_topk_logprobs_request(args, payload)
     if args.use_output_store and not evaluation and any(payload.get(field.request_key) for field in FIELDS):
+        if payload["return_routed_experts"] and getattr(
+            args, "ernie55_physical_routing_payload", False
+        ):  # config-access-exempt: optional ERNIE routing CLI flag varies by experiment
+            raise StorePlanError("ERNIE55 physical routing requires inline payloads, not --use-output-store")
         if "image_data" in payload:
             # A media prompt's routed experts have one row per expanded media token, not per prompt token.
             raise StorePlanError("--use-output-store does not serve multimodal prompts")
@@ -313,17 +317,26 @@ def _decode_topk_buffer(info: str, num_tokens: int, num_layers: int, topk: int) 
 
 def get_routed_experts_from_response(args, output, num_tokens: int):
     payload = output["meta_info"].get("routed_experts")
-    return None if payload is None else decode_routed_experts(payload, num_tokens, args.num_layers)
+    return None if payload is None else decode_rollout_routed_experts(args, payload, num_tokens)
 
 
 def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
     meta_info = output["meta_info"]
     if (routed_experts := meta_info.get("routed_experts")) is None:
+        no_output_abort = not meta_info.get("completion_tokens") and (
+            (meta_info.get("finish_reason") or {}).get("type") == "abort"
+        )
+        if payload.get("return_routed_experts") and not payload.get(OUTPUT_STORE_REQUEST_KEY) and not no_output_abort:
+            # Fail at the first response, not when the finished batch reaches the trainer's R3 checks.
+            raise ValueError(
+                "the request asked for return_routed_experts but the response carries no routed_experts: "
+                "a router that re-serializes /generate (sglang-router) dropped the field; use --use-miles-router"
+            )
         return None
     start = payload.get("routed_experts_start_len", 0)
     # The engine's token count: it may expand multimodal prompts beyond sample.tokens.
     num_tokens = meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - start
-    patch = decode_routed_experts(routed_experts, num_tokens, args.num_layers)
+    patch = decode_rollout_routed_experts(args, routed_experts, num_tokens)
     if start == 0:
         return patch
     retained = sample.rollout_routed_experts

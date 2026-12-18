@@ -674,5 +674,9 @@ def process_rollout_data_shard(args, rollout_data):
     # the perf metrics count the tokens trained on; present only when the split left rows out
     Timer().seq_lens = rollout_data.pop("trained_seq_lens", total_lengths)
     rollout_data["total_lengths"] = [total_lengths[i] for i in partition]
+    # Keep the batch-global reward column intact. Correct-sample
+    # metrics need its original indices alongside this shard's local responses.
+    if "raw_reward" in rollout_data:
+        rollout_data["raw_reward_indices"] = partition
 
     return rollout_data

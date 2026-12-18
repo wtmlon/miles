@@ -94,6 +94,27 @@ class TrainConfig(BaseConfig):
             help="The method to convert megatron weights to hugging face weights for SGLang.",
         ),
     ] = "raw"
+    megatron_bridge_model_api: A[
+        str,
+        Arg(
+            choices=["provider", "builder"],
+            help=(
+                "Model construction API for --megatron-to-hf-mode bridge. "
+                "'provider' preserves existing behavior; 'builder' builds bare stages from "
+                "AutoBridge.get_model_config(), leaving distributed wrapping to Miles."
+            ),
+        ),
+    ] = "provider"
+    custom_megatron_model_config_path: A[
+        CustomFunctionConfig | None,
+        Arg(
+            help=(
+                "Builder-only model-config hook, called before finalize as "
+                "hook(model_config, *, args). Mutate declared config fields in place and return None. "
+                "args is the standard immutable custom-function view with flattened backend fields."
+            ),
+        ),
+    ] = None
     routed_expert_qat: A[
         str | None,
         Arg(

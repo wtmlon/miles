@@ -413,7 +413,8 @@ def _torch_log_probs_and_entropy(
                 debug_unified_grad_fused_logprob=args.debug_unified_grad_fused_logprob,
             )
 
-        log_probs_list.append(log_prob.squeeze(-1))
+        # True-on-policy already returns [R]. Never squeeze a one-row CP shard into a scalar.
+        log_probs_list.append(log_prob.squeeze(1) if log_prob.ndim == 2 else log_prob)
         if with_entropy:
             entropy_list.append(entropy)
 

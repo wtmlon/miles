@@ -1,4 +1,6 @@
+import json
 from contextlib import contextmanager
+from pathlib import Path
 
 from miles.backends.training_utils.model_companion import ModelCompanionInstallationUtils
 
@@ -12,6 +14,23 @@ def load_auto_bridge(hf_checkpoint: str):
     from megatron.bridge import AutoBridge
 
     import miles_plugins.megatron_bridge  # noqa: F401
+
+    config_path = Path(hf_checkpoint) / "config.json"
+    if config_path.is_file():
+        config_dict = json.loads(config_path.read_text(encoding="utf-8"))
+        model_type = config_dict.get("model_type")
+        if model_type in {"ernie5_5_moe", "ernie5_5"}:
+            from megatron.bridge.models.ernie.configuration_ernie55 import Ernie55Config, Ernie55LegacyConfig
+            from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
+
+            # Miles also uses SGLang's AutoConfig alias. It translates ERNIE D-layer
+            # ratios from -2 to 0 for inference, which is not the Bridge layout.
+            # Bind Bridge's config to its lazy shard wrapper without changing the
+            # global registry, checkpoint JSON, or source directory.
+            config_cls = Ernie55Config if model_type == "ernie5_5_moe" else Ernie55LegacyConfig
+            pretrained = PreTrainedCausalLM.from_pretrained(hf_checkpoint, trust_remote_code=True)
+            pretrained.config = config_cls.from_dict(config_dict)
+            return AutoBridge(pretrained)
 
     return AutoBridge.from_hf_pretrained(hf_checkpoint, trust_remote_code=True)
 
@@ -103,7 +122,10 @@ def apply_dsa_backend_args(provider, args) -> None:
                 "experimental_attention_variant='dsv4_hybrid' does not support "
                 "--use-indexer-replay or --use-rollout-indexer-replay"
             )
-        provider.dsa_kernel_backend = explicit or "cudnn"
+        # `--dsa-attention-backend megatron` picks the portable unfused kernels, which is
+        # the only working path when the installed FlashMLA cannot serve this model's
+        # d_qk (e.g. 576 for ERNIE 5.5) or has no cuDNN DSA frontend.
+        provider.dsa_kernel_backend = explicit or {"tilelang": "cudnn", "megatron": "none"}[args.dsa_attention_backend]
         return
 
     backend = args.dsa_attention_backend

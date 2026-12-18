@@ -130,7 +130,7 @@ class BaseReplayManager:
         self.replays.append(replay)
         return replay
 
-    def set_current(self, replay: Replay):
+    def set_current(self, replay: Replay | None):
         self.current = replay
 
     def get_current(self) -> Replay | None:

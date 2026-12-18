@@ -240,7 +240,7 @@ def test_a_dump_keeps_none_for_a_sample_no_micro_batch_holds(monkeypatch):
     assert [rows is None for rows in rollout_data["routes"]] == [False, False, True]
 
 
-def _fill_thd_cp2(monkeypatch, *, cp_rank, allgather_cp, lengths, data_pad_size_multiplier, indexer):
+def _fill_thd_cp2(monkeypatch, *, cp_rank, allgather_cp, lengths, data_pad_size_multiplier, indexer, local_rows=None):
     """Fill one thd micro batch on CP rank ``cp_rank`` of 2; sample ``i`` has replay rows ``10(i+1) + j``."""
     args = SimpleNamespace(
         qkv_format="thd",
@@ -258,10 +258,12 @@ def _fill_thd_cp2(monkeypatch, *, cp_rank, allgather_cp, lengths, data_pad_size_
         "max_seq_lens": None,
     }
     replay = _Replay(supports_zigzag_cp=indexer)
+    iterator = DataIterator(rollout_data, micro_batch_size=len(lengths))
+    iterator.thd_local_rows = local_rows
     _attach(
         _manager([replay], indexer=indexer),
         args=args,
-        data_iterator=[DataIterator(rollout_data, micro_batch_size=len(lengths))],
+        data_iterator=[iterator],
         num_microbatches=[1],
         rollout_data=rollout_data,
     )
@@ -290,6 +292,20 @@ def test_fill_replay_thd_zigzag_cp(monkeypatch, indexer, expected_by_rank):
             indexer=indexer,
         )
         assert recorded == expected
+
+
+def test_fill_replay_thd_zigzag_cp_follows_the_row_budget(monkeypatch):
+    # get_batch pads the tokens to the budget's 12 rows with a tail document; replay pads the same rows.
+    recorded = _fill_thd_cp2(
+        monkeypatch,
+        cp_rank=0,
+        allgather_cp=False,
+        lengths=(5, 3),
+        data_pad_size_multiplier=4,
+        indexer=False,
+        local_rows=[12],
+    )
+    assert recorded == [10, 11, -1, -1, 20, -1] + [-1] * 6
 
 
 @pytest.mark.parametrize("indexer", [False, True], ids=["moe", "indexer"])

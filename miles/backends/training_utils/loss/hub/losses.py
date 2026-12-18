@@ -347,9 +347,9 @@ def policy_loss_function(
         if args.kl_loss_coef != 0:
             loss = loss + args.kl_loss_coef * kl_loss
 
-    # make sure the gradient could backprop correctly; fp32 sum avoids fp16 inf -> nan
+    # Keep empty CP ranks in backward without reading unused logits (0 * NaN is NaN).
     if log_probs.numel() == 0:
-        loss += 0 * logits.sum(dtype=torch.float32)
+        loss = loss + logits[:0].sum(dtype=torch.float32)
 
     train_rollout_logprob_abs_diff = None
     train_rollout_kl = None
@@ -511,9 +511,9 @@ def sft_loss_function(
     log_probs = torch.cat(log_probs, dim=0)
     loss = -sum_of_sample_mean(log_probs)
 
-    # make sure the gradient could backprop correctly; fp32 sum avoids fp16 inf -> nan
+    # Keep empty CP ranks in backward without reading unused logits (0 * NaN is NaN).
     if log_probs.numel() == 0:
-        loss += 0 * logits.sum(dtype=torch.float32)
+        loss = loss + logits[:0].sum(dtype=torch.float32)
 
     return (
         loss,

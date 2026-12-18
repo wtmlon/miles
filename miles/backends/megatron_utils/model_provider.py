@@ -2,6 +2,7 @@
 import inspect
 import logging
 from contextlib import nullcontext
+from functools import wraps
 from typing import Literal
 
 import torch
@@ -16,6 +17,7 @@ from megatron.core.transformer.spec_utils import import_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import core_transformer_config_from_args
 
+from miles.backends.megatron_utils.bridge_builder import BridgeStageBuilder, validate_bridge_builder_options
 from miles.backends.training_utils.model_companion import ModelCompanionInstallationUtils
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.args.runtime import TrainerConfig
@@ -111,7 +113,7 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
 
     # TEGroupedLinear rounds the routed-expert weights onto this format's grid once per forward-backward pass.
     provider.moe_expert_fake_quant = args.routed_expert_qat
-    if provider.moe_expert_fake_quant is not None:
+    if args.routed_expert_qat is not None:
         validate_moe_expert_fake_quant_config(provider)
 
     # MoE token dispatcher (same-name, always present)
@@ -163,6 +165,52 @@ def get_model_provider_func(
     args: TrainerConfig,
     role: Literal["actor", "critic"] = "actor",
 ):
+    validate_bridge_builder_options(args)
+    if args.megatron_bridge_model_api == "builder":
+        if role != "actor":
+            raise ValueError("Bridge builder currently supports actor/reference models, not critic heads")
+        bridge = load_auto_bridge(args.hf_checkpoint)
+        model_config_hook = None
+        if (hook_path := args.custom_megatron_model_config_path) is not None:
+            hook = load_function(hook_path)
+            hook_args = compute_custom_function_config(args, hook_path)
+
+            def model_config_hook(model_config):
+                return hook(model_config, args=hook_args)
+
+        builder = BridgeStageBuilder(
+            bridge=bridge,
+            args=args,
+            apply_runtime_config=_apply_bridge_runtime_config,
+            model_config_hook=model_config_hook,
+        )
+
+        def wrapped_bridge_builder(
+            pre_process: bool = True,
+            post_process: bool = True,
+            vp_stage: int | None = None,
+            config: TransformerConfig | None = None,
+            pg_collection=None,
+        ):
+            # Newer Megatron wrappers pass their config to the callback. Bridge's
+            # finalized model_config remains authoritative; do not rebuild from it.
+            model = builder.build(
+                pg_collection=pg_collection, pre_process=pre_process, post_process=post_process, vp_stage=vp_stage
+            )
+            ModelCompanionInstallationUtils.install(model=model, chunk_index=vp_stage or 0)
+            # Preserve signature metadata for forward-capability checks.
+            forward = model.forward
+
+            @wraps(forward)
+            def logits_only_forward(*forward_args, **forward_kwargs):
+                output = forward(*forward_args, **forward_kwargs)
+                return output[0] if isinstance(output, tuple) else output
+
+            model.forward = logits_only_forward
+            return model
+
+        return wrapped_bridge_builder
+
     # Support custom model provider path (similar to --custom-rm-path for reward models)
     if (custom_model_provider_path := args.custom_model_provider_path) is not None:
 

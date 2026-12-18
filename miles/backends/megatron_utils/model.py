@@ -23,6 +23,7 @@ from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.utils import get_model_config
 from megatron.training.training import get_model
 
+from miles.backends.megatron_utils.bridge_builder import validate_bridge_builder_options
 from miles.backends.megatron_utils.ft.indep_dp import allreduce_grads_and_losses_across_replicas
 from miles.backends.megatron_utils.lm_head import check_model_takes_output_processor, lm_head_forward_kwargs
 from miles.backends.megatron_utils.local_weight_checksum import dump_local_weight_checksums
@@ -122,6 +123,14 @@ def get_optimizer_param_scheduler(args: TrainerConfig, optimizer: MegatronOptimi
     else:
         lr_warmup_steps = args.backend.lr_warmup_iters * args.backend.global_batch_size
 
+    # Megatron's SchedulerConfig.finalize_scheduler_config() binds both ends to weight_decay for the
+    # constant schedule; Miles builds the scheduler directly, so apply the same default here.
+    start_wd = args.backend.start_weight_decay
+    end_wd = args.backend.end_weight_decay
+    if args.backend.weight_decay_incr_style == "constant":
+        start_wd = args.backend.weight_decay if start_wd is None else start_wd
+        end_wd = args.backend.weight_decay if end_wd is None else end_wd
+
     opt_param_scheduler = OptimizerParamScheduler(
         optimizer,
         init_lr=args.backend.lr_warmup_init,
@@ -130,8 +139,8 @@ def get_optimizer_param_scheduler(args: TrainerConfig, optimizer: MegatronOptimi
         lr_warmup_steps=lr_warmup_steps,
         lr_decay_steps=lr_decay_steps,
         lr_decay_style=args.backend.lr_decay_style,
-        start_wd=args.backend.start_weight_decay,
-        end_wd=args.backend.end_weight_decay,
+        start_wd=start_wd,
+        end_wd=end_wd,
         wd_incr_steps=wd_incr_steps,
         wd_incr_style=args.backend.weight_decay_incr_style,
         use_checkpoint_opt_param_scheduler=args.backend.use_checkpoint_opt_param_scheduler,
@@ -171,6 +180,7 @@ def setup_model_and_optimizer(
               ``None`` when ``--debug-disable-optimizer`` is set.
     """
     assert isinstance(args, TrainerConfig)
+    validate_bridge_builder_options(args)
     assert not args.backend.moe_use_upcycling
 
     lora_attached = is_multi_lora_enabled(args) or (is_lora_enabled(args) and role == "actor")
@@ -296,6 +306,14 @@ def should_disable_forward_pre_hook(args: TrainerConfig) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _model_mask_kwargs(batch):
+    # Loss supervision is input-aligned; only physical padding is excluded from router counts.
+    masks = {"loss_mask": batch["input_loss_masks"]}
+    if "padding_mask" in batch:
+        masks["padding_mask"] = batch["padding_mask"]
+    return masks
+
+
 @torch.no_grad()
 def forward_only(
     f: Callable[..., dict[str, list[torch.Tensor]]],
@@ -366,7 +384,7 @@ def forward_only(
         )
         unconcat_tokens = batch["unconcat_tokens"]
         tokens = batch["tokens"]
-        packed_seq_params = get_packed_seq_params(batch, args)
+        packed_seq_params = get_packed_seq_params(batch, args, config)
         total_lengths = batch["total_lengths"]
         response_lengths = batch["response_lengths"]
         rollout_sampling_mask = get_rollout_sampling_masks(batch) if use_rollout_sampling_mask else None
@@ -380,7 +398,7 @@ def forward_only(
             attention_mask=None,
             labels=None,
             packed_seq_params=packed_seq_params,
-            loss_mask=batch["input_loss_masks"],
+            **_model_mask_kwargs(batch),
             **(filter_keys(batch, ["witness_ids"]) if args.enable_witness else {}),
             **(batch["multimodal_train_inputs"] if batch["multimodal_train_inputs"] is not None else {}),
             **lm_head_kwargs,
@@ -532,48 +550,49 @@ def run_forward_backward_pass(
 
         from miles.utils.replay_base import all_replay_managers
 
-        old_stages = [m.stage for m in all_replay_managers]
-        for m in all_replay_managers:
-            m.stage = "replay_forward"
+        # The pipeline resumes the outer replay stage for activation recomputation,
+        # including when metadata construction or a forward raises.
+        previous_stages = [(m, m.stage) for m in all_replay_managers]
+        try:
+            for m in all_replay_managers:
+                m.stage = "replay_forward"
 
-        lm_head_kwargs, lm_head = lm_head_forward_kwargs(args, model_chunks)
-        if return_schedule_plan:
-            assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
-            assert lm_head is None, "--log-probs-backend fused_lm_head is not supported with combined 1f1b"
-            assert not args.enable_witness, "Witness is not supported with combined 1f1b (build_schedule_plan)"
-            output_tensor = model.build_schedule_plan(
-                input_ids=batch["tokens"],
-                position_ids=batch.get("position_ids"),
-                attention_mask=None,
-                labels=None,
-                packed_seq_params=get_packed_seq_params(batch, args),
-                loss_mask=batch["input_loss_masks"],
-            )
-        else:
-            forward_kwargs = {
-                "input_ids": batch["tokens"],
-                "position_ids": batch.get("position_ids"),
-                "attention_mask": None,
-                "labels": None,
-                "packed_seq_params": get_packed_seq_params(batch, args),
-                # Aligned with input_ids. With labels=None, Megatron derives the MTP labels
-                # from input_ids and shifts this mask itself; without MTP it never reads it.
-                "loss_mask": batch["input_loss_masks"],
-                **(filter_keys(batch, ["witness_ids"]) if args.enable_witness else {}),
-            }
+            lm_head_kwargs, lm_head = lm_head_forward_kwargs(args, model_chunks)
+            if return_schedule_plan:
+                assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
+                assert lm_head is None, "--log-probs-backend fused_lm_head is not supported with combined 1f1b"
+                assert not args.enable_witness, "Witness is not supported with combined 1f1b (build_schedule_plan)"
+                output_tensor = model.build_schedule_plan(
+                    input_ids=batch["tokens"],
+                    position_ids=batch.get("position_ids"),
+                    attention_mask=None,
+                    labels=None,
+                    packed_seq_params=get_packed_seq_params(batch, args, get_model_config(model)),
+                    **_model_mask_kwargs(batch),
+                )
+            else:
+                forward_kwargs = {
+                    "input_ids": batch["tokens"],
+                    "position_ids": batch.get("position_ids"),
+                    "attention_mask": None,
+                    "labels": None,
+                    "packed_seq_params": get_packed_seq_params(batch, args, get_model_config(model)),
+                    **_model_mask_kwargs(batch),
+                    **(filter_keys(batch, ["witness_ids"]) if args.enable_witness else {}),
+                }
 
-            if (x := batch["multimodal_train_inputs"]) is not None:
-                forward_kwargs.update(x)
-            forward_kwargs.update(lm_head_kwargs)
+                if (x := batch["multimodal_train_inputs"]) is not None:
+                    forward_kwargs.update(x)
+                forward_kwargs.update(lm_head_kwargs)
 
-            output_tensor = model(
-                **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
-            )
-            if lm_head is not None:
-                batch["lm_head"] = lm_head
-
-        for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
-            m.stage = old_stage
+                output_tensor = model(
+                    **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+                )
+                if lm_head is not None:
+                    batch["lm_head"] = lm_head
+        finally:
+            for manager, stage in previous_stages:
+                manager.stage = stage
 
         return output_tensor, partial(
             loss_function,
@@ -794,6 +813,14 @@ def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
     if is_lora_enabled(args) and args.megatron_to_hf_mode == "bridge":
         # Bridge expert adapters sum their EP-replicated grads in finalize; other runs need no Bridge
         from megatron.bridge.peft.utils import finalize_model_grads_with_expert_adapter_sync as finalize
+    if (
+        getattr(config, "ernie_router_bias_contiguous_cp_counts", False) and config.context_parallel_size > 1
+    ):  # config-access-exempt: optional ERNIE router flag may be absent from older Megatron
+        # Miles installs its own iteration hooks instead of Bridge's training setup.
+        # Redistribute zigzag router counts before MCore consumes the BF16 counters.
+        from megatron.bridge.models.ernie.modeling_ernie55.router_bias_counts import finalize_with_contiguous_cp_counts
+
+        finalize = partial(finalize_with_contiguous_cp_counts, finalize)
     finalize_kwargs = {"finalize": finalize}
     if not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args):
         finalize_kwargs["chunked_offload_optimizer"] = optimizer

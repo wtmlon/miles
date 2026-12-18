@@ -4713,6 +4713,7 @@ def test_native_backends_own_the_mtp_detach_heads_argument(
 def _dsv41_thd_args(**overrides) -> SimpleNamespace:
     args = dict(
         model_name="deepseekv41",
+        megatron_bridge_model_api="provider",
         context_parallel_size=1,
         allgather_cp=True,
         qkv_format="thd",

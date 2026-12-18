@@ -3,7 +3,7 @@ import logging
 from argparse import Namespace
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -169,6 +169,9 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
             ipc_gather_src=self._ipc_gather_src,
             ipc_gather_group=self._ipc_gather_group,
             selector=self._selector,
+            offload_train=bool(
+                getattr(self.args, "offload_train", False)
+            ),  # config-access-exempt: optional offload CLI flag defaults off on older schema
         )
         if self.use_distribute and self._is_distributed_src_rank:
             futures_distributed = update_weights_from_distributed(
@@ -180,17 +183,41 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
             )
             if futures_distributed:
                 futures = (futures or []) + futures_distributed
-        check_weight_sync_results(async_utils.wait_futures(futures or []), is_lora=False)
-        # Only the gather source receives the engine RPC future, but every rank
-        # owns storage referenced by the gathered CUDA IPC handles. Keep each
-        # producer bucket alive until its consumer has completed the import.
-        if self._ipc_gather_group is not None:
-            dist.barrier(group=self._ipc_gather_group)
-        del long_lived_tensors
+        try:
+            check_weight_sync_results(async_utils.wait_futures(futures or []), is_lora=False)
+        finally:
+            # Only the gather source receives the engine RPC future, but every rank
+            # owns storage referenced by the gathered CUDA IPC handles. Keep each
+            # producer bucket alive until its consumer has completed the import -- on the
+            # failure path too, where peers are still inside their own import and only the
+            # source rank sees the error.
+            if self._ipc_gather_group is not None:
+                dist.barrier(group=self._ipc_gather_group)
+            del long_lived_tensors
 
     def after_engines_resumed(self) -> None:
         torch.cuda.ipc_collect()
         torch.cuda.empty_cache()
+
+
+def _ipc_staging_bypass(offload_train: bool):
+    """CUDA IPC can only export a handle for memory that came from cudaMalloc. Under
+    --offload-train the torch_memory_saver hook backs new allocations with cuMemCreate, and
+    cuIpcGetMemHandle rejects those ("allocation not created from malloc API function"), so the
+    flattened staging tensor has to be built outside the saver region -- the same bypass
+    checkpoint.py already uses for mbridge's state_dict allocations.
+
+    _update_receiver_weights already holds torch_memory_saver.disable() around the whole update,
+    so the saver is normally off here; entering disable() again trips its active-region assert."""
+    if not offload_train:
+        return nullcontext()
+    from torch_memory_saver import torch_memory_saver
+
+    impl = getattr(torch_memory_saver, "_impl", None)  # config-access-exempt: optional saver internals
+    # Only the real saver exposes the active-region flag; test doubles fall through to disable().
+    if impl is not None and not impl._binary_wrapper.cdll.tms_get_interesting_region():
+        return nullcontext()
+    return torch_memory_saver.disable()
 
 
 def _send_to_colocated_engine(
@@ -200,6 +227,7 @@ def _send_to_colocated_engine(
     ipc_gather_src,
     ipc_gather_group,
     selector: str = "all",
+    offload_train: bool = False,
 ) -> tuple[list[Future], Any]:
     # Placeholder ranks (GPU slots reserved but no engine) have no gather group.
     # gather_object is only collective among group members, so we skip entirely.
@@ -222,15 +250,16 @@ def _send_to_colocated_engine(
             converted_named_tensors_by_dtypes[dtype].append((name, tensor))
 
     serialized_tensors: list = []
-    for _dtype, named_tensors in converted_named_tensors_by_dtypes.items():
-        with _ipc_shareable_allocations():
-            flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=named_tensors)
-        flattened_tensor_data = {
-            "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
-            "metadata": flattened_tensor_bucket.get_metadata(),
-        }
-        long_live_tensors.append(flattened_tensor_data)
-        serialized_tensors.append(MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True))
+    with _ipc_staging_bypass(offload_train):
+        for _dtype, named_tensors in converted_named_tensors_by_dtypes.items():
+            with _ipc_shareable_allocations():
+                flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=named_tensors)
+            flattened_tensor_data = {
+                "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
+                "metadata": flattened_tensor_bucket.get_metadata(),
+            }
+            long_live_tensors.append(flattened_tensor_data)
+            serialized_tensors.append(MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True))
 
     serialized_named_tensors = [None] * dist.get_world_size(ipc_gather_group) if is_gather_src else None
     dist.gather_object(

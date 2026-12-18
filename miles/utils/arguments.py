@@ -1287,6 +1287,18 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
         )
 
 
+def _validate_reward_key(args) -> None:
+    """The dapo scorer returns {"score", "acc", "pred"}; without --reward-key every reward is that dict,
+    which only fails after weight sync and a whole rollout, inside reward normalization."""
+    custom_scoring = getattr(args, "custom_rm_path", None) or getattr(
+        args, "custom_reward_post_process_path", None
+    )  # config-access-exempt: optional RM and Bridge CLI fields vary by parser version
+    if (
+        getattr(args, "rm_type", None) == "dapo" and not args.reward_key and not custom_scoring
+    ):  # config-access-exempt: optional RM and Bridge CLI fields vary by parser version
+        raise ValueError("--rm-type dapo scores each sample with a dict; set --reward-key score")
+
+
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -1644,6 +1656,7 @@ def miles_validate_args(args):
     if args.eps_clip_high is None:
         args.eps_clip_high = args.eps_clip
 
+    _validate_reward_key(args)
     if args.eval_reward_key is None:
         args.eval_reward_key = args.reward_key
 
@@ -2601,6 +2614,24 @@ def hf_validate_args(args, hf_config):
             "DeepSeek-V4.1 indexer replay cannot run on packed samples under --qkv-format thd: use "
             "--micro-batch-size 1 without --use-dynamic-batch-size, or --qkv-format bshd."
         )
+
+    if args.megatron_bridge_model_api == "builder":
+        # Hybrid builders may expand one HF block to multiple Megatron positions.
+        # The converted config owns that shape; raw HF num_hidden_layers is not
+        # the Megatron scheduling/R3 layer count. Keep legacy validation unchanged.
+        from miles.backends.megatron_utils.bridge_builder import validate_bridge_builder_model_shape
+        from miles.utils.megatron_bridge_utils import load_auto_bridge
+
+        bridge_model_config = load_auto_bridge(args.hf_checkpoint).get_model_config()
+        # Bridge owns the architecture. Megatron-LM versions that dropped a sizing flag from their
+        # CLI (e.g. --layernorm-epsilon) leave the dataclass default in args, so align it to Bridge
+        # instead of failing the shape check on a value the command line cannot spell.
+        if hasattr(bridge_model_config, "layernorm_epsilon") and hasattr(
+            args, "layernorm_epsilon"
+        ):  # config-access-exempt: optional RM and Bridge CLI fields vary by parser version
+            args.layernorm_epsilon = bridge_model_config.layernorm_epsilon
+        validate_bridge_builder_model_shape(args, bridge_model_config)
+        return
 
     # MiniMax-M3 names the dense width dense_intermediate_size and the expert width intermediate_size
     if hasattr(hf_config, "dense_intermediate_size"):  # config-access-exempt: model-specific key

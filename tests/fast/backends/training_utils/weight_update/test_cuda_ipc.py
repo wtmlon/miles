@@ -150,6 +150,7 @@ class TestConnect:
 class TestColocatedBaseSend:
     def test_bucket_storage_is_released_after_all_ipc_consumers_finish(self) -> None:
         protocol = UpdateWeightFromTensor.__new__(UpdateWeightFromTensor)
+        protocol.args = Namespace(offload_train=False)
         protocol.use_distribute = False
         protocol._ipc_engine = MagicMock()
         protocol._ipc_gather_src = 0

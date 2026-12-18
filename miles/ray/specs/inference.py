@@ -510,4 +510,12 @@ def compute_inference_engine_env_vars(args, *, pp_size: int, health_check_timeou
     # Match the trainer's temperature-scaled logprobs on every worker,
     # overriding inherited environment and dumper settings.
     env_vars["SGLANG_RETURN_ORIGINAL_LOGPROB"] = "0"
+    if args.colocate and (python_path := os.environ.get("PYTHONPATH")):
+        # SGLang's dumper probes `megatron.core`, and some Megatron-LM builds switch the process-wide
+        # torch_memory_saver to hook_mode="torch" on import, which cannot pause CUDA graphs.
+        env_vars["PYTHONPATH"] = os.pathsep.join(
+            entry
+            for entry in python_path.split(os.pathsep)
+            if not os.path.isdir(os.path.join(entry, "megatron", "core"))
+        )
     return env_vars

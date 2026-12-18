@@ -165,10 +165,12 @@ def attach_replay_data(
             # A copy: store rows are views of a slot the next micro batch overwrites.
             kept_rows.update((j, torch.cat(r, dim=1)) for j, r in zip(order[index], rows, strict=True) if r)
 
-        replay_data = [pack([r[i] for r in rows], layout, pad_size) for i in range(len(blocks))]
+        # A ThdRowBudget pads the token pack to an agreed row count; the replay rows follow it.
+        local_rows = None if data_iterator[0].thd_local_rows is None else data_iterator[0].thd_local_rows[index]
+        replay_data = [pack([r[i] for r in rows], layout, pad_size, local_rows) for i in range(len(blocks))]
         manager.register_replay_list_func(manager.replays, replay_data, blocks=blocks)
 
-    def pack(replay_data, layout, pad_size):
+    def pack(replay_data, layout, pad_size, local_rows=None):
         """One block's rows of the micro batch's samples, in the token layout its forward consumes."""
         if qkv_format == "bshd":
             replay_data = torch.stack(replay_data, dim=0)
@@ -188,6 +190,8 @@ def attach_replay_data(
                     offset += r.shape[0] * layout.cp_size
             replay_data = torch.cat(replay_data, dim=0)
             pad = (pad_size - replay_data.size(0) % pad_size) % pad_size
+            if local_rows is not None:
+                pad = local_rows - replay_data.size(0)
             if pad != 0:
                 replay_data = pad_func(replay_data, pad)
 
